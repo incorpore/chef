@@ -156,7 +156,7 @@ function recipePage({ r, base, related, products, productsTitle, adjacent, comme
     <div class="hero-media">
       ${gallery.length ? `<div class="gallery" data-gallery>${gallery.map((g, i) => `<figure>${c.thumb(g.url, g.caption || r.title, { w: 1200, h: 900, eager: i === 0, sizes: '(min-width: 900px) 50vw, 100vw', max: 1920 })}${g.caption && i ? `<figcaption>${esc(g.caption)}</figcaption>` : ''}</figure>`).join('')}</div>${gallery.length > 1 ? `<div class="gallery-dots">${gallery.map((_, i) => `<button data-goto="${i}" aria-label="Foto ${i + 1}"></button>`).join('')}</div>` : ''}` : `<div class="ph ph-hero">${icon('chef')}</div>`}
       ${r.video ? `<a href="#video" class="chip chip-video hero-video">${icon('play')} Ver vídeo</a>` : ''}
-      ${r.cover && r.cover_credit ? `<p class="photo-credit">${r.cover_credit_url ? `<a href="${esc(r.cover_credit_url)}" target="_blank" rel="nofollow noopener">${esc(r.cover_credit)}</a>` : esc(r.cover_credit)}</p>` : ''}
+      ${r.cover && r.cover_credit ? `<p class="photo-credit">${photoCredit(r)}</p>` : ''}
     </div>
     <div class="hero-info">
       <nav class="crumbs"><a href="/">Início</a> › ${r.category ? `<a href="/categoria/${esc(r.category.slug)}">${esc(r.category.name)}</a> › ` : ''}<span>${esc(r.title)}</span></nav>
@@ -303,6 +303,17 @@ function recipePage({ r, base, related, products, productsTitle, adjacent, comme
 }
 
 /** Título otimizado (até ~60 caracteres no Google): "Bolo de cenoura: receita fácil e passo a passo". */
+/** Crédito da foto. Unsplash exige "Foto de <fotógrafo> no <Unsplash>", com os dois links (e utm). */
+function photoCredit(r) {
+  const m = String(r.cover_credit).match(/^Foto:\s*(.+?)\s*\/\s*Unsplash$/);
+  if (m && /^https:\/\/images\.unsplash\.com\//.test(r.cover || '')) {
+    const utm = 'utm_source=chef_receitas&utm_medium=referral';
+    const who = /^https:\/\/unsplash\.com\//.test(r.cover_credit_url || '') ? `<a href="${esc(r.cover_credit_url)}" target="_blank" rel="nofollow noopener">${esc(m[1])}</a>` : esc(m[1]);
+    return `Foto de ${who} no <a href="https://unsplash.com/?${utm}" target="_blank" rel="nofollow noopener">Unsplash</a>`;
+  }
+  return r.cover_credit_url ? `<a href="${esc(r.cover_credit_url)}" target="_blank" rel="nofollow noopener">${esc(r.cover_credit)}</a>` : esc(r.cover_credit);
+}
+
 function seoTitle(r) {
   if (/^receita/i.test(r.title) || r.title.length > 40) return r.title;
   const suffix = r.difficulty === 1 ? ': receita fácil e passo a passo' : ': receita passo a passo';

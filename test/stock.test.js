@@ -265,6 +265,7 @@ test('Unsplash: busca (sem fotos pagas), foto fica no Unsplash em tamanhos otimi
   const page = await (await fetch(`${base}/receita/${r.slug}`)).text();
   assert.match(page, /srcset="https:\/\/images\.unsplash\.com\/photo-1\?ixid=abc&amp;w=320[^"]*320w/, 'tamanhos responsivos do próprio Unsplash');
   assert.match(page, /"image":\["https:\/\/images\.unsplash\.com\/photo-1\?ixid=abc&w=1280[^"]*fm=jpg/, 'Google recebe JPEG');
+  assert.match(page, /Foto de <a href="https:\/\/unsplash\.com\/@lia\?utm_source=[^"]*"[^>]*>Lia Souza<\/a> no <a href="https:\/\/unsplash\.com\/\?utm_source=[^"]*"[^>]*>Unsplash<\/a>/, 'crédito do Unsplash com os dois links');
   assert.ok((await admin.req('GET', '/api/v1/fotos/pendentes?modo=bancos')).data.items.some((x) => /Unsplash/.test(x.cover_credit)));
   // cota da hora acabou → mensagem clara (429)
   stock._reset();
