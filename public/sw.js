@@ -1,5 +1,5 @@
 /* Chef — Service Worker: offline, cache de receitas e notificações de timer */
-const VERSION = 'chef-v5';
+const VERSION = 'chef-v6'; // trocar a versão apaga os caches antigos ao ativar
 const STATIC = `${VERSION}-static`;
 const PAGES = `${VERSION}-pages`;
 const IMAGES = `${VERSION}-images`;
@@ -38,14 +38,16 @@ async function networkFirst(req) {
   }
 }
 
-// Estáticos: cache primeiro, atualiza em segundo plano
+// Estáticos: cache primeiro, atualiza em segundo plano.
+// CSS/JS vêm com ?v=<versão>: só serve do cache a MESMA versão (senão a página nova rodaria com o script
+// antigo e quebraria depois de uma atualização). Versão diferente vai à rede; sem internet, usa a que tiver.
 async function staleWhileRevalidate(req, cacheName) {
   const cache = await caches.open(cacheName);
-  const hit = await cache.match(req, { ignoreSearch: cacheName === STATIC });
+  const hit = await cache.match(req);
   const net = fetch(req).then((res) => {
     if (res.ok || res.type === 'opaque') cache.put(req, res.clone());
     return res;
-  }).catch(() => hit);
+  }).catch(() => hit || (cacheName === STATIC ? cache.match(req, { ignoreSearch: true }) : undefined));
   return hit || net;
 }
 
