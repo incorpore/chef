@@ -1,11 +1,18 @@
 # syntax=docker/dockerfile:1
 # Imagem do Chef — multi-arquitetura (amd64 e arm64), pronta para ZimaOS/CasaOS, Unraid, Synology e afins.
 
-# 1) Dependências de produção (camada separada = builds mais rápidos)
-FROM node:22-alpine AS deps
+# 1) Dependências de produção, instaladas na arquitetura da máquina que constrói ($BUILDPLATFORM) já no
+#    formato da arquitetura de destino (--cpu/--os/--libc). Assim o npm nunca roda dentro do emulador
+#    (QEMU), que quebra com "Illegal instruction" em algumas versões do Node. Nenhuma dependência compila
+#    código: o sharp vem pronto para linux-musl x64/arm64.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
+ARG TARGETARCH
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+RUN CPU=$(case "$TARGETARCH" in arm64) echo arm64;; *) echo x64;; esac) \
+ && npm ci --omit=dev --no-audit --no-fund --os=linux --libc=musl --cpu="$CPU" \
+ && npm cache clean --force \
+ && mkdir -p /out/data /out/uploads
 
 # 2) Imagem final, enxuta
 FROM node:22-alpine
@@ -29,8 +36,8 @@ COPY src ./src
 COPY public ./public
 COPY scripts ./scripts
 COPY assets ./assets
-RUN mkdir -p /app/data /app/uploads \
- && chown -R node:node /app/data /app/uploads
+# Pastas de dados do usuário "node" (sem RUN: nada executa no emulador ao gerar a versão arm64)
+COPY --from=deps --chown=node:node /out/ /app/
 
 # Banco de dados (data) e fotos/vídeos (uploads) ficam fora do container
 VOLUME ["/app/data", "/app/uploads"]
