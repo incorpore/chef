@@ -107,11 +107,24 @@ function loadUser(req, res, next) {
   const auth = req.headers.authorization || '';
   const d = db.get();
   if (/^Bearer\s+/i.test(auth)) {
-    const row = d.prepare('SELECT k.id AS key_id, u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(hashApiKey(auth.replace(/^Bearer\s+/i, '').trim()));
-    if (!row) return res.status(401).json({ error: 'Chave de API inválida' });
-    d.prepare("UPDATE api_keys SET last_used_at = datetime('now') WHERE id = ?").run(row.key_id);
-    req.user = row;
-    req.viaApiKey = true;
+    const token = auth.replace(/^Bearer\s+/i, '').trim();
+    const row = d.prepare('SELECT k.id AS key_id, u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(hashApiKey(token));
+    if (row) {
+      d.prepare("UPDATE api_keys SET last_used_at = datetime('now') WHERE id = ?").run(row.key_id);
+      req.user = row;
+      req.viaApiKey = true;
+      return next();
+    }
+    // Token OAuth (conectores MCP): vale no /mcp e na API, com as permissões de quem autorizou
+    const oauth = require('./oauth');
+    const viaOAuth = (req.path.startsWith('/mcp') || req.path.startsWith('/api/')) && oauth.enabled() ? oauth.userForToken(token) : null;
+    if (!viaOAuth) {
+      if (req.path.startsWith('/mcp')) res.setHeader('WWW-Authenticate', `Bearer error="invalid_token", resource_metadata="${oauth.resourceMetadataUrl(req)}"`);
+      return res.status(401).json({ error: 'Chave de API ou token inválido (ou expirado)' });
+    }
+    req.user = viaOAuth;
+    req.viaApiKey = true; // mesmas restrições das chaves (não troca senha/e-mail nem cria chaves)
+    req.viaOAuth = true;
   } else {
     const jar = parseCookies(req.headers.cookie);
     const s = readSessionToken(isSecure(req) ? jar[COOKIE_SECURE] || jar[COOKIE_PLAIN] : jar[COOKIE_PLAIN]);

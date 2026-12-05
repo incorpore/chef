@@ -591,6 +591,17 @@
       $$('[data-mcp-tpl]').forEach((c) => { c.textContent = c.dataset.mcpTpl.split('SUA_CHAVE').join(k.key); });
       loadKeys();
     });
+    const appsEl = $('[data-oauth-apps]');
+    const loadApps = async () => {
+      if (!appsEl) return;
+      try {
+        const r = await api('/oauth/apps');
+        appsEl.innerHTML = r.items.length ? `<table class="table table-admin"><thead><tr><th>Aplicativo</th><th>Conectado</th><th>Último uso</th><th></th></tr></thead><tbody>${r.items.map((a) => `<tr><td>${esc(a.name)}</td><td>${fmtDate(a.connected_at)}</td><td>${fmtDate(a.last_used_at)}</td><td class="row-actions"><button class="link danger" data-oauth-revoke="${esc(a.client_id)}">desconectar</button></td></tr>`).join('')}</tbody></table>` : `<p class="empty">${r.enabled ? 'Nenhum aplicativo conectado por login ainda.' : 'O login com OAuth está desativado; use uma chave.'}</p>`;
+      } catch (err) { appsEl.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
+    };
+    on('[data-oauth-revoke]', 'click', async (e, b) => { if (confirm('Desconectar este aplicativo? Ele perde o acesso na hora.')) { await api(`/oauth/apps/${encodeURIComponent(b.dataset.oauthRevoke)}`, { method: 'DELETE' }); toast('Aplicativo desconectado'); loadApps(); } });
+    $('[data-mcp-oauth]')?.addEventListener('change', async (e) => { try { await api('/settings', { method: 'PUT', body: { mcpOAuth: e.target.checked } }); toast(e.target.checked ? '✅ Login com OAuth permitido' : 'Login com OAuth desativado (só chaves)'); loadApps(); } catch (err) { toast(err.message); } });
+    loadApps();
     on('[data-mcp-copy]', 'click', async (e, b) => { const t = $(`[data-mcp-code="${b.dataset.mcpCopy}"]`).textContent; if (await window.Chef.copyText(t)) toast('📋 Copiado'); else prompt('Copie:', t); });
     on('[data-copy-key]', 'click', async (e, b) => { if (await window.Chef.copyText(b.dataset.copyKey)) toast('🔑 Chave copiada'); else prompt('Copie a chave:', b.dataset.copyKey); });
     on('[data-revoke]', 'click', async (e, b) => { if (confirm('Revogar esta chave?')) { await api(`/keys/${b.dataset.revoke}`, { method: 'DELETE' }); loadKeys(); } });

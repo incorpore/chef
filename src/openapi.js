@@ -135,6 +135,8 @@ const ROUTES = [
   ['post', '/users/{id}/invite', 'Usuários e chaves', 'admin', 'Reenvia o convite por e-mail', { params: [P.id], ok: [200, 'Ok'], errors: [404, 502] }],
   ['get', '/keys', 'Usuários e chaves', 'user', 'Suas chaves de API (sem o segredo)', { ok: [200, items(S.obj({ id: S.int(), name: S.str(), prefix: S.str(), last_used_at: S.str(), created_at: S.str() }))] }],
   ['post', '/keys', 'Usuários e chaves', 'user', 'Cria chave de API (o segredo aparece só nesta resposta)', { body: B(S.obj({ name: S.str() }), false), ok: [201, S.obj({ id: S.int(), key: S.str('Guarde: não é mostrada de novo'), prefix: S.str() })], errors: [400, 403], description: 'Só pelo painel (cookie), não com outra chave. Máx. 20 por pessoa.' }],
+  ['get', '/oauth/apps', 'Usuários e chaves', 'user', 'Aplicativos conectados por OAuth (ex.: Claude) à sua conta', { ok: [200, S.obj({ enabled: S.bool(), items: S.arr(S.obj({ client_id: S.str(), name: S.str(), connected_at: S.str(), last_used_at: S.str(), sessions: S.int() })) })] }],
+  ['delete', '/oauth/apps/{id}', 'Usuários e chaves', 'user', 'Desconecta um aplicativo OAuth (apaga os tokens dele)', { params: [{ name: 'id', in: 'path', required: true, description: 'client_id do aplicativo', schema: S.str() }], ok: [200, 'Ok'], errors: [404] }],
   ['delete', '/keys/{id}', 'Usuários e chaves', 'user', 'Revoga uma chave sua', { params: [P.id], ok: [200, 'Ok'], errors: [404] }],
 
   // Receitas

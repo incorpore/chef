@@ -236,14 +236,16 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
 | Endereço | `https://SEU-SITE/mcp` |
 | Transporte | Streamable HTTP: `POST` com JSON-RPC 2.0, resposta `application/json` (sem SSE; `GET`/`DELETE` respondem 405), sem estado |
 | Protocolo | `2025-11-25`, `2025-06-18`, `2025-03-26` e `2024-11-05` (negociado no `initialize`) |
-| Autenticação | `Authorization: Bearer <chave>` (Painel → API). Para clientes sem cabeçalho: `https://SEU-SITE/mcp/k/<chave>` |
-| Permissões | As da conta dona da chave: sem chave só leitura pública; autor altera só as próprias receitas; ferramentas de admin só aparecem para administradores |
+| Autenticação | A pessoa escolhe: **login com OAuth 2.1** (o cliente descobre sozinho pelo `401` + `WWW-Authenticate: resource_metadata`, registra-se, abre o login do Chef e a tela "Permitir"; PKCE S256 obrigatório) **ou chave (token)**: `Authorization: Bearer <chave>` ou, para clientes sem cabeçalho, `https://SEU-SITE/mcp/k/<chave>` |
+| OAuth | Metadados RFC 9728 (`/.well-known/oauth-protected-resource`) e RFC 8414 (`/.well-known/oauth-authorization-server`); registro dinâmico RFC 7591 (`/oauth/register`); `/oauth/authorize`, `/oauth/token` (código e renovação com rotação), `/oauth/revoke`. Token de acesso de 1 h, renovação de 60 dias; só hashes no banco. O admin pode desligar o OAuth (Painel → API) sem afetar as chaves |
+| Permissões | As da conta que autorizou ou dona da chave: autor altera só as próprias receitas; ferramentas de admin só aparecem para administradores. Sem login, o `/mcp` responde `401` |
 | Segurança | Mesmas validações e limites da API REST (as ferramentas chamam a API por dentro); `Origin` de outros sites é recusado (proteção contra DNS rebinding); 240 chamadas/min por IP |
 
 **Conectar:**
 
-- **claude.ai** (site e app): Configurações → Conectores → *Adicionar conector personalizado* → URL `https://SEU-SITE/mcp/k/SUA_CHAVE`. Trate essa URL como senha; revogar a chave corta o acesso.
-- **Claude Code:** `claude mcp add --transport http chef https://SEU-SITE/mcp --header "Authorization: Bearer SUA_CHAVE"`
+- **claude.ai** (site e app): Configurações → Conectores → *Adicionar conector personalizado*. **Com login:** URL `https://SEU-SITE/mcp` → *Conectar* → login do Chef → *Permitir*. **Com chave:** URL `https://SEU-SITE/mcp/k/SUA_CHAVE` (trate como senha; revogar a chave corta o acesso).
+- **Claude Code:** com login, `claude mcp add --transport http chef https://SEU-SITE/mcp` e depois `/mcp` → *Autenticar*; com chave, acrescente `--header "Authorization: Bearer SUA_CHAVE"`.
+- **Aplicativos conectados:** Painel → API lista os apps autorizados por login, com botão para desconectar.
 - **Claude Desktop / clientes stdio:** baixe a ponte `https://SEU-SITE/mcp-stdio.js` (só precisa do Node 18+) e configure:
   ```json
   { "mcpServers": { "chef": { "command": "node", "args": ["/caminho/chef-mcp-stdio.js"], "env": { "CHEF_URL": "https://SEU-SITE", "CHEF_API_KEY": "SUA_CHAVE" } } } }

@@ -91,6 +91,7 @@ function createApp() {
   app.use(auth.loadUser);
   app.use(ctx.middleware);
 
+  app.use(require('./oauth').router()); // OAuth 2.1 do MCP: /.well-known/…, /oauth/register, /oauth/authorize, /oauth/token
   app.use('/mcp', require('./mcp').router());
   // Ponte stdio → HTTP para clientes MCP locais (Claude Desktop): node mcp-stdio.js
   app.get('/mcp-stdio.js', (req, res) => res.type('text/javascript').set('Content-Disposition', 'attachment; filename="chef-mcp-stdio.js"').sendFile(require('node:path').join(config.root, 'scripts', 'mcp-stdio.js')));

@@ -43,6 +43,7 @@ const DEFAULTS = {
   siteUrl: '',
   gscProperty: '',
   stockDisabled: '', // bancos de imagens desligados (sem apagar a chave): "pexels,unsplash"
+  mcpOAuth: true, // MCP: login com OAuth (além das chaves de API)
   seoAuto: true, // toda semana ajusta título/descrição SEO pelas oportunidades do Search Console (nunca os escritos à mão)
   seoAutoLastRun: '', // propriedade do Google Search Console (vazio = detecta pelo endereço do site)
   notifyComments: true,

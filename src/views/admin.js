@@ -623,17 +623,26 @@ function apiPage({ user, base = '' }) {
       <h2>Conectar ao Claude (MCP)</h2>
       <p class="hint">Com o MCP, o Claude busca, cria e edita receitas do site direto na conversa (ex.: <i>"crie uma receita de bolo de fubá como rascunho"</i>, <i>"coloque esta foto como capa"</i>, <i>"adicione o vídeo do YouTube à receita"</i>, <i>"quais receitas estão quase na 1ª página do Google?"</i>). Gere uma chave acima (ex.: "Claude"): os exemplos abaixo já aparecem com ela. A chave tem as permissões da sua conta.</p>
       <p><b>Endereço do servidor MCP:</b> <code>${esc(mcp)}</code></p>
+      <p class="hint">Escolha como entrar: <b>com login (OAuth)</b>, sem copiar nenhuma chave, ou <b>com uma chave (token)</b>. As duas formas têm as permissões da sua conta e podem ser cortadas a qualquer momento.</p>
+      ${user.role === 'admin' ? `<label class="check"><input type="checkbox" data-mcp-oauth${settings.all().mcpOAuth !== false ? ' checked' : ''}> Permitir conectar com login (OAuth)</label>` : ''}
       <details open><summary><b>Claude.ai</b> (site e app) — conector personalizado</summary>
-        <ol><li>Em claude.ai, abra <b>Configurações → Conectores</b> e clique em <b>Adicionar conector personalizado</b>.</li><li>Nome: <b>${esc(settings.all().siteName)}</b>. Em URL, cole o endereço abaixo (ele já leva a chave, porque o claude.ai não deixa configurar cabeçalhos):</li></ol>
-        ${snip('claudeai', `${mcp}/k/SUA_CHAVE`)}
-        <p class="hint">Trate esse endereço como uma senha. Para cortar o acesso, revogue a chave na tabela acima.</p></details>
+        <ol><li>Em claude.ai, abra <b>Configurações → Conectores</b> e clique em <b>Adicionar conector personalizado</b>.</li><li>Nome: <b>${esc(settings.all().siteName)}</b>. Em URL, cole <b>um</b> dos endereços:</li></ol>
+        <p><b>Opção 1 — com login (OAuth, recomendado):</b> depois de colar, clique em <b>Conectar</b>; abre o login do ${esc(settings.all().siteName)} e você clica em <b>Permitir</b>.</p>
+        ${snip('claudeai-oauth', mcp)}
+        <p><b>Opção 2 — com chave (token):</b> o endereço já leva a chave (trate como senha; revogue a chave para cortar o acesso).</p>
+        ${snip('claudeai', `${mcp}/k/SUA_CHAVE`)}</details>
       <details><summary><b>Claude Code</b> (terminal)</summary>
+        <p><b>Com login (OAuth):</b> depois de adicionar, rode <code>/mcp</code> no Claude Code e escolha <b>Autenticar</b>.</p>
+        ${snip('code-oauth', `claude mcp add --transport http chef ${mcp}`)}
+        <p><b>Com chave (token):</b></p>
         ${snip('code', `claude mcp add --transport http chef ${mcp} --header "Authorization: Bearer SUA_CHAVE"`)}</details>
       <details><summary><b>Claude Desktop</b> e outros clientes locais</summary>
         <p class="hint">Baixe a ponte <a href="/mcp-stdio.js" download>chef-mcp-stdio.js</a> (precisa só do Node 18+), salve numa pasta e, no Claude Desktop, abra <b>Configurações → Desenvolvedor → Editar configuração</b> e acrescente:</p>
         ${snip('desktop', JSON.stringify({ mcpServers: { chef: { command: 'node', args: ['/caminho/para/chef-mcp-stdio.js'], env: { CHEF_URL: base, CHEF_API_KEY: 'SUA_CHAVE' } } } }, null, 2))}
         <p class="hint">Reinicie o Claude Desktop depois de salvar. Clientes que aceitam MCP por HTTP com cabeçalho podem usar direto <code>${esc(mcp)}</code> com <code>Authorization: Bearer SUA_CHAVE</code>.</p></details>
       <p class="hint">Ferramentas e detalhes técnicos: <a href="/api/docs#mcp">/api/docs#mcp</a>.</p>
+      <h3 class="mcp-apps-h">Aplicativos conectados (login OAuth)</h3>
+      <div data-oauth-apps><p class="empty">Carregando…</p></div>
     </section>` });
 }
 

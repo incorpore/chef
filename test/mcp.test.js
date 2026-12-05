@@ -25,7 +25,8 @@ let adminKey;
 let authorKey;
 let id = 0;
 
-async function rpc(method, params, { key, url = '/mcp', headers = {} } = {}) {
+async function rpc(method, params, { key = '__admin__', url = '/mcp', headers = {} } = {}) {
+  if (key === '__admin__') key = url === '/mcp' ? adminKey : null; // sem chave explícita: admin (anônimo = key: null)
   const res = await fetch(base + url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(key ? { authorization: `Bearer ${key}` } : {}), ...headers },
@@ -74,10 +75,11 @@ test('initialize negocia a versão do protocolo e informa ferramentas', async ()
 
 test('ferramentas visíveis conforme a conta: visitante, autor e admin', async () => {
   const names = async (key) => (await rpc('tools/list', {}, { key })).body.result.tools.map((t) => t.name);
-  const anon = await names();
+  const anonRes = await rpc('tools/list', {}, { key: null });
+  assert.equal(anonRes.status, 401, 'sem login: 401 para o cliente abrir o login OAuth');
+  assert.match(anonRes.headers.get('www-authenticate'), /resource_metadata="http:\/\/127\.0\.0\.1:\d+\/\.well-known\/oauth-protected-resource"/);
   const author = await names(authorKey);
   const admin = await names(adminKey);
-  assert.ok(anon.includes('buscar_receitas') && !anon.includes('criar_receita'));
   assert.ok(author.includes('criar_receita') && !author.includes('oportunidades_google'));
   assert.ok(admin.includes('oportunidades_google') && admin.includes('adicionar_produto_afiliado'));
   const tools = (await rpc('tools/list', {}, { key: adminKey })).body.result.tools;
@@ -89,9 +91,6 @@ test('ferramentas visíveis conforme a conta: visitante, autor e admin', async (
   const denied = await call('oportunidades_google', {}, { key: authorKey });
   assert.equal(denied.isError, true);
   assert.match(denied.text, /administradores/);
-  const noKey = await call('criar_receita', { title: 'X' });
-  assert.equal(noKey.isError, true);
-  assert.match(noKey.text, /chave/);
   assert.equal((await rpc('tools/list', {}, { key: 'chef_invalida_000000000000000000000' })).status, 401);
 });
 

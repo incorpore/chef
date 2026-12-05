@@ -534,5 +534,12 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .mcp-panel ol { margin: 8px 0; padding-left: 20px; }
 .mcp-snip { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
 .mcp-snip pre { flex: 1; min-width: 0; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); overflow-x: auto; font-size: .82rem; }
-.mcp-snip code { white-space: pre; background: none; padding: 0; }
+.mcp-snip code { white-space: pre; background: none; padding: 0; color: var(--ink); opacity: 1; font-size: .82rem; }
 @media (max-width: 600px) { .mcp-snip { flex-direction: column; } .mcp-snip pre { width: 100%; } }
+
+.mcp-apps-h { margin: 18px 0 6px; font-size: 1rem; }
+/* Tela "Permitir acesso" (OAuth) */
+.oauth-box h1 { font-size: 1.4rem; }
+.oauth-perms { margin: 10px 0 14px; padding-left: 20px; color: var(--ink-2); }
+.oauth-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.oauth-actions .btn { flex: 1 1 140px; }

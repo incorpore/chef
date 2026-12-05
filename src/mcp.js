@@ -241,8 +241,13 @@ function router() {
     }
     const body = req.body;
     if (body === undefined || body === null || typeof body !== 'object') return res.status(400).json(rpcError(null, -32700, 'JSON inválido'));
-    // Sem chave: só as ferramentas públicas de leitura (como na API REST); as demais pedem a chave
-    if (!req.user) res.setHeader('WWW-Authenticate', 'Bearer realm="chef"');
+    // Sem login: 401 com o endereço dos metadados OAuth (o cliente MCP abre o login do Chef sozinho)
+    // ou, para quem preferir, a chave de API no cabeçalho / na URL
+    if (!req.user) {
+      const oauth = require('./oauth');
+      res.setHeader('WWW-Authenticate', oauth.enabled() ? `Bearer resource_metadata="${oauth.resourceMetadataUrl(req)}"` : 'Bearer realm="chef"');
+      return res.status(401).json(rpcError(Array.isArray(body) ? null : body.id, -32001, oauth.enabled() ? 'Faça login (OAuth) ou envie a chave de API: Authorization: Bearer <chave>' : 'Envie a chave de API: Authorization: Bearer <chave> (Painel → API)'));
+    }
     if (Array.isArray(body)) {
       if (!body.length || body.length > 20) return res.status(400).json(rpcError(null, -32600, 'Lote vazio ou grande demais'));
       const out = (await Promise.all(body.map((m) => handle(m, req)))).filter(Boolean);

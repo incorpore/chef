@@ -290,6 +290,14 @@ router.post('/keys', auth.requireUser, rateLimit('keys', 20, 60 * 60e3), (req, r
   auth.audit(req, 'key.create', k.prefix);
   res.status(201).json(k);
 });
+// Aplicativos conectados por OAuth (ex.: Claude): ver e desconectar
+router.get('/oauth/apps', auth.requireUser, (req, res) => res.json({ enabled: require('../oauth').enabled(), items: require('../oauth').appsFor(req.user.id) }));
+router.delete('/oauth/apps/:id', auth.requireUser, (req, res) => {
+  const n = require('../oauth').revokeApp(req.user.id, req.params.id);
+  if (!n) return notFound(res, 'Aplicativo não encontrado');
+  auth.audit(req, 'oauth.revoke', req.params.id);
+  res.json({ ok: true });
+});
 router.delete('/keys/:id', auth.requireUser, (req, res) => {
   // Filtra pelo dono: o ID vindo da tela nunca é suficiente
   const r = db.get().prepare('DELETE FROM api_keys WHERE id = ? AND user_id = ?').run(idParam(req.params.id), req.user.id);
