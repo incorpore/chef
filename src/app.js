@@ -79,6 +79,7 @@ function createApp() {
 
   // Corpo das requisições: limites de tamanho (importação em lote aceita mais)
   app.use('/api/v1/import/json', express.json({ limit: '20mb' }));
+  app.use('/mcp', express.json({ limit: '30mb' })); // fotos/vídeos em base64 pelo MCP (até 20 MB)
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb', parameterLimit: 100 }));
   // MCP: clientes que não deixam configurar cabeçalho (ex.: conectores do claude.ai) usam /mcp/k/<chave>

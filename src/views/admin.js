@@ -621,7 +621,7 @@ function apiPage({ user, base = '' }) {
 
     <section class="panel mcp-panel" data-mcp>
       <h2>Conectar ao Claude (MCP)</h2>
-      <p class="hint">Com o MCP, o Claude busca, cria e edita receitas do site direto na conversa (ex.: <i>"crie uma receita de bolo de fubá como rascunho"</i>, <i>"quais receitas estão quase na 1ª página do Google?"</i>). Gere uma chave acima (ex.: "Claude"): os exemplos abaixo já aparecem com ela. A chave tem as permissões da sua conta.</p>
+      <p class="hint">Com o MCP, o Claude busca, cria e edita receitas do site direto na conversa (ex.: <i>"crie uma receita de bolo de fubá como rascunho"</i>, <i>"coloque esta foto como capa"</i>, <i>"adicione o vídeo do YouTube à receita"</i>, <i>"quais receitas estão quase na 1ª página do Google?"</i>). Gere uma chave acima (ex.: "Claude"): os exemplos abaixo já aparecem com ela. A chave tem as permissões da sua conta.</p>
       <p><b>Endereço do servidor MCP:</b> <code>${esc(mcp)}</code></p>
       <details open><summary><b>Claude.ai</b> (site e app) — conector personalizado</summary>
         <ol><li>Em claude.ai, abra <b>Configurações → Conectores</b> e clique em <b>Adicionar conector personalizado</b>.</li><li>Nome: <b>${esc(settings.all().siteName)}</b>. Em URL, cole o endereço abaixo (ele já leva a chave, porque o claude.ai não deixa configurar cabeçalhos):</li></ol>

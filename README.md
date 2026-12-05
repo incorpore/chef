@@ -219,6 +219,7 @@ src/affiliates.js    afiliados por link (Amazon, Shopee, Mercado Livre) e atuali
 src/shopee.js        cliente da Open API da Shopee Afiliados
 src/utensils.js      detecção de utensílios no modo de preparo
 src/mcp.js           servidor MCP (Streamable HTTP) para o Claude e outros assistentes
+src/mcp-media.js     ferramentas MCP de fotos, vídeos, arquivos e gestão
 scripts/mcp-stdio.js ponte stdio → HTTP para clientes MCP locais (Claude Desktop)
 src/routes/          api.js (REST), pages.js (site), admin.js (painel)
 src/views/           templates HTML renderizados no servidor
@@ -248,7 +249,16 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
   { "mcpServers": { "chef": { "command": "node", "args": ["/caminho/chef-mcp-stdio.js"], "env": { "CHEF_URL": "https://SEU-SITE", "CHEF_API_KEY": "SUA_CHAVE" } } } }
   ```
 
-**Ferramentas:** `buscar_receitas`, `ver_receita`, `receita_aleatoria`, `receitas_parecidas`, `listar_categorias`, `listar_tags` (públicas); `criar_receita` (rascunho por padrão), `atualizar_receita`, `excluir_receita`, `importar_receita_url`, `comentarios_para_moderar`, `moderar_comentario`, `estatisticas` (com chave); `oportunidades_google`, `adicionar_produto_afiliado` (admin). A lista completa com os parâmetros fica em `/api/docs#mcp`.
+**Ferramentas (43):**
+
+- **Receitas:** `buscar_receitas`, `ver_receita`, `receita_aleatoria`, `receitas_parecidas` (públicas); `criar_receita` (rascunho por padrão), `atualizar_receita` (inclui publicar e vincular produtos), `duplicar_receita`, `excluir_receita`, `receitas_em_massa`, `importar_receita_url`.
+- **Fotos e vídeos:** `ver_midia_da_receita`, `definir_capa` / `remover_capa`, `adicionar_foto_galeria` / `substituir_foto_galeria` / `remover_foto_galeria`, `definir_foto_do_passo` / `remover_foto_do_passo`, `definir_video` / `remover_video`, `enviar_arquivo`, `listar_arquivos`, `excluir_arquivo`. Aceitam link (`https://…`, baixado e otimizado pelo site, ou `/uploads/…`) ou o arquivo em **base64** (até 20 MB); vídeos do YouTube, Vimeo, TikTok e Instagram ficam como link.
+- **Fotos grátis:** `buscar_fotos_gratis` e `usar_foto_gratis` (Pexels, Pixabay e Unsplash, com crédito).
+- **Organização e moderação:** `listar_categorias`, `listar_tags`, `criar_categoria` / `atualizar_categoria` / `excluir_categoria` (admin), `comentarios_para_moderar`, `moderar_comentario`, `excluir_comentario`, `estatisticas`.
+- **Afiliados (admin):** `adicionar_produto_afiliado`, `listar_produtos`, `atualizar_produto`, `atualizar_preco_produto`, `excluir_produto`.
+- **Admin:** `ver_configuracoes`, `alterar_configuracoes`, `oportunidades_google`, `seo_automatico` (ver, simular, aplicar).
+
+A lista completa com os parâmetros fica em `/api/docs#mcp`.
 
 **Testar na mão:**
 

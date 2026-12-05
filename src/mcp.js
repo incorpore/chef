@@ -41,6 +41,7 @@ const recipeFields = {
   seo_title: str('Título para o Google (até 60 caracteres)'),
   seo_description: str('Descrição para o Google (120–155 caracteres)'),
   status: str('draft (rascunho) ou published (publicada)', { enum: ['draft', 'published'] }),
+  products: { type: 'array', items: { type: 'integer' }, description: 'IDs de produtos de afiliado vinculados (veja listar_produtos)' },
 };
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const RO = { readOnlyHint: true, openWorldHint: false };
@@ -119,6 +120,8 @@ const TOOLS = [
     }],
 ];
 
+TOOLS.push(...require('./mcp-media').TOOLS);
+
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {
   if (!r || typeof r !== 'object') return r;
@@ -140,11 +143,12 @@ function apiCaller(req) {
   const port = req.socket.localPort;
   const internal = `http://127.0.0.1:${port}`;
   const base = require('./config').baseUrl || `${req.protocol}://${req.get('host')}`;
-  return async (method, path, body) => {
+  const call = async (method, path, body) => {
+    const form = typeof FormData !== 'undefined' && body instanceof FormData;
     const res = await fetch(`${internal}/api/v1${path}`, {
       method,
-      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(body && !form ? { 'content-type': 'application/json' } : {}) },
+      body: form ? body : body ? JSON.stringify(body) : undefined,
     });
     const text = (await res.text()).split(internal).join(base); // links absolutos com o endereço público
     let data;
@@ -152,6 +156,8 @@ function apiCaller(req) {
     if (!res.ok) throw new CallError(data?.error || `Erro ${res.status}`, res.status);
     return data;
   };
+  call.raw = call; // multipart (FormData) para /uploads
+  return call;
 }
 
 // ---------------- JSON-RPC ----------------
@@ -162,6 +168,8 @@ function instructions() {
   const s = settings.all();
   return `Ferramentas do site de receitas "${s.siteName}". Use buscar_receitas para encontrar receitas e ver_receita para os detalhes; os links devolvidos podem ser mostrados à pessoa. `
     + 'Ao criar receitas, deixe como rascunho (status "draft") a menos que a pessoa peça para publicar; escreva em português do Brasil, com ingredientes um por linha (com quantidades) e passos curtos e numeráveis. '
+    + 'Fotos e vídeos: informe um link (https://…) ou o arquivo em base64; links externos de imagem são baixados e otimizados pelo site; vídeos do YouTube/Vimeo/TikTok/Instagram ficam como link. '
+    + 'Para fotos grátis, use buscar_fotos_gratis e depois usar_foto_gratis com o objeto "foto" escolhido. '
     + 'Confirme antes de excluir. Erros vêm com mensagem em português explicando o motivo.';
 }
 
@@ -202,8 +210,10 @@ async function handle(msg, req) {
         if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… (resposta cortada; refine a busca ou use paginação)`;
         return rpcResult(msg.id, { content: [{ type: 'text', text }], isError: false });
       } catch (e) {
-        if (!(e instanceof CallError)) console.error('[mcp]', params.name, e);
-        return rpcResult(msg.id, { content: [{ type: 'text', text: e instanceof CallError ? e.message : 'Erro interno ao executar a ferramenta' }], isError: true });
+        // Erros da API e das validações têm mensagem em português; falhas inesperadas vão para o log
+        const known = e instanceof CallError || (e && e.status && e.status < 500);
+        if (!known) console.error('[mcp]', params.name, e);
+        return rpcResult(msg.id, { content: [{ type: 'text', text: known ? e.message : 'Erro interno ao executar a ferramenta' }], isError: true });
       }
     }
     case 'resources/list':
