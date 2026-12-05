@@ -678,3 +678,6 @@ button.code-chip.copied { background: color-mix(in srgb, var(--ok) 20%, #fff); }
 .cook-shop-card b { overflow-wrap: normal; word-break: normal; font-size: .82rem; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .cook-shop-card small { color: var(--ink-3); font-size: .75rem; }
 .cook-shop-note { margin: 6px 0 0; font-size: .7rem; color: var(--ink-3); text-align: center; }
+
+.api-mcp-tools td { vertical-align: top; overflow-wrap: anywhere; }
+.api-mcp-tools small code { font-size: .78rem; }

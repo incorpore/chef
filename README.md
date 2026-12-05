@@ -30,6 +30,7 @@ Site/sistema para publicar e compartilhar suas receitas, com **busca por palavra
 ### Importação e API
 - **Importar por URL**: lê `schema.org/Recipe` (JSON‑LD, o mesmo formato que o Google usa), microdata ou, como último recurso, a estrutura da página. Pode baixar as imagens para o seu servidor e tem proteção contra SSRF.
 - Formas de importar: atalho de navegador (bookmarklet), **"Compartilhar → Chef"** no celular (PWA share target) e importação em lote de JSON (backup).
+- **Servidor MCP** em `/mcp` para conectar o **Claude** (claude.ai, Claude Desktop, Claude Code) e outros assistentes: buscar, criar e editar receitas, moderar comentários, ver estatísticas e oportunidades do Google em linguagem natural. Passo a passo com a sua chave em Painel → API; detalhes técnicos abaixo em "Servidor MCP".
 - **API REST** `/api/v1` completa (mais de 100 endpoints): tudo o que o painel faz também funciona por integrações (n8n, Zapier, Make, scripts), usando chaves (Bearer).
   - Documentação navegável em `/api/docs`, gerada da especificação **OpenAPI 3.1** (`/api/v1/openapi.json`, que pode ser importada no Postman, Insomnia ou n8n). Endpoints agrupados por assunto, com parâmetros, corpo, permissões e respostas.
   - Leitura pública com CORS. Erros sempre como `{"error": "mensagem"}` com o código HTTP certo. Saúde em `/api/v1/health`.
@@ -217,8 +218,41 @@ src/monetization.js  anúncios e vitrine de produtos
 src/affiliates.js    afiliados por link (Amazon, Shopee, Mercado Livre) e atualização automática
 src/shopee.js        cliente da Open API da Shopee Afiliados
 src/utensils.js      detecção de utensílios no modo de preparo
+src/mcp.js           servidor MCP (Streamable HTTP) para o Claude e outros assistentes
+scripts/mcp-stdio.js ponte stdio → HTTP para clientes MCP locais (Claude Desktop)
 src/routes/          api.js (REST), pages.js (site), admin.js (painel)
 src/views/           templates HTML renderizados no servidor
 public/js/           app.js (PWA, timers, favoritos), recipe.js (modo cozinha), tools.js, admin.js
 public/sw.js         service worker
+```
+
+## Servidor MCP (Claude e outros assistentes)
+
+O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Context Protocol). Conectado ao Claude, você pede em português: *"crie uma receita de bolo de fubá como rascunho"*, *"quais receitas de frango levam menos de 30 minutos?"*, *"aprove os comentários pendentes"*, *"o que está quase na 1ª página do Google?"*.
+
+| Item | Valor |
+|---|---|
+| Endereço | `https://SEU-SITE/mcp` |
+| Transporte | Streamable HTTP: `POST` com JSON-RPC 2.0, resposta `application/json` (sem SSE; `GET`/`DELETE` respondem 405), sem estado |
+| Protocolo | `2025-11-25`, `2025-06-18`, `2025-03-26` e `2024-11-05` (negociado no `initialize`) |
+| Autenticação | `Authorization: Bearer <chave>` (Painel → API). Para clientes sem cabeçalho: `https://SEU-SITE/mcp/k/<chave>` |
+| Permissões | As da conta dona da chave: sem chave só leitura pública; autor altera só as próprias receitas; ferramentas de admin só aparecem para administradores |
+| Segurança | Mesmas validações e limites da API REST (as ferramentas chamam a API por dentro); `Origin` de outros sites é recusado (proteção contra DNS rebinding); 240 chamadas/min por IP |
+
+**Conectar:**
+
+- **claude.ai** (site e app): Configurações → Conectores → *Adicionar conector personalizado* → URL `https://SEU-SITE/mcp/k/SUA_CHAVE`. Trate essa URL como senha; revogar a chave corta o acesso.
+- **Claude Code:** `claude mcp add --transport http chef https://SEU-SITE/mcp --header "Authorization: Bearer SUA_CHAVE"`
+- **Claude Desktop / clientes stdio:** baixe a ponte `https://SEU-SITE/mcp-stdio.js` (só precisa do Node 18+) e configure:
+  ```json
+  { "mcpServers": { "chef": { "command": "node", "args": ["/caminho/chef-mcp-stdio.js"], "env": { "CHEF_URL": "https://SEU-SITE", "CHEF_API_KEY": "SUA_CHAVE" } } } }
+  ```
+
+**Ferramentas:** `buscar_receitas`, `ver_receita`, `receita_aleatoria`, `receitas_parecidas`, `listar_categorias`, `listar_tags` (públicas); `criar_receita` (rascunho por padrão), `atualizar_receita`, `excluir_receita`, `importar_receita_url`, `comentarios_para_moderar`, `moderar_comentario`, `estatisticas` (com chave); `oportunidades_google`, `adicionar_produto_afiliado` (admin). A lista completa com os parâmetros fica em `/api/docs#mcp`.
+
+**Testar na mão:**
+
+```bash
+curl -s https://SEU-SITE/mcp -H "Authorization: Bearer SUA_CHAVE" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"buscar_receitas","arguments":{"q":"bolo"}}}'
 ```

@@ -280,6 +280,18 @@ curl -X POST "${esc(base)}/api/v1/uploads" -H "Authorization: Bearer SUA_CHAVE" 
 # Cadastrar produto de afiliado a partir do link (admin)
 curl -X POST "${esc(base)}/api/v1/products/preview" \\
   -H "Authorization: Bearer SUA_CHAVE" -H "Content-Type: application/json" -d '{"url":"https://link.amazon/xxxx"}'</code></pre>
+  <h2 id="mcp">Servidor MCP (Claude e outros assistentes)</h2>
+  <p>O site também é um servidor <b>MCP</b> (Model Context Protocol): conecte o Claude (claude.ai, Claude Desktop, Claude Code) ou outro cliente MCP e peça em linguagem natural para buscar, criar e editar receitas. Passo a passo com a sua chave em <a href="/admin/api">Painel → API</a>.</p>
+  <ul>
+    <li><b>Endereço:</b> <code>${esc(base)}/mcp</code> — transporte <i>Streamable HTTP</i> (POST com JSON-RPC 2.0, respostas em JSON, sem SSE). Protocolo ${require('../mcp').PROTOCOL_VERSIONS.map((v) => `<code>${v}</code>`).join(', ')}.</li>
+    <li><b>Autenticação:</b> <code>Authorization: Bearer SUA_CHAVE</code>; para clientes sem cabeçalho (conectores do claude.ai), <code>${esc(base)}/mcp/k/SUA_CHAVE</code>. Sem chave, só as ferramentas públicas de leitura.</li>
+    <li><b>Clientes locais (stdio):</b> ponte <a href="/mcp-stdio.js"><code>/mcp-stdio.js</code></a> (Node 18+): <code>CHEF_URL=${esc(base)} CHEF_API_KEY=SUA_CHAVE node chef-mcp-stdio.js</code>.</li>
+    <li>As ferramentas chamam esta mesma API, com as mesmas permissões e validações.</li>
+  </ul>
+  <table class="table api-mcp-tools"><thead><tr><th>Ferramenta</th><th>Acesso</th><th>O que faz</th></tr></thead><tbody>
+  ${require('../mcp').TOOLS.map(([name, access, , description, schema]) => `<tr><td><code>${name}</code></td><td>${{ public: 'Público', user: '🔑 Chave', admin: '🔒 Admin' }[access]}</td><td>${esc(description)}<br><small>${Object.keys(schema.properties).map((k) => `<code>${k}</code>${(schema.required || []).includes(k) ? '*' : ''}`).join(' ') || 'sem parâmetros'}</small></td></tr>`).join('')}
+  </tbody></table>
+  <p><small>* obrigatório</small></p>
   <h2>Endpoints</h2>
   <nav class="api-toc">${[...groups.values()].filter((g) => g.ops.length).map((g) => `<a href="#g-${u.slugify(g.name)}">${esc(g.name)} <small>${g.ops.length}</small></a>`).join('')}</nav></div>
   ${[...groups.values()].filter((g) => g.ops.length).map((g) => `<section class="api-group" id="g-${u.slugify(g.name)}"><h2>${esc(g.name)}</h2><p class="api-gd">${esc(g.description)}</p>${g.ops.map(opHtml).join('')}</section>`).join('')}

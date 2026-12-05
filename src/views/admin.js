@@ -610,12 +610,31 @@ function settingsPage({ user, categories = [], siteUrl = '' }) {
   <section class="panel"><h2>Minha conta</h2><p>Nome, foto, e-mail e senha agora ficam em <a href="/admin/perfil">Meu perfil</a>.</p></section>` });
 }
 
-function apiPage({ user }) {
+function apiPage({ user, base = '' }) {
+  const mcp = `${base}/mcp`;
+  const snip = (id, text) => `<div class="mcp-snip"><pre><code data-mcp-tpl="${esc(text)}" data-mcp-code="${id}">${esc(text)}</code></pre><button type="button" class="btn btn-sm" data-mcp-copy="${id}">Copiar</button></div>`;
   return simplePage({ user, title: 'API', active: 'api', body: `
-    <section class="panel"><p>Use chaves para criar e editar receitas por integrações (Zapier, n8n, scripts, apps). Documentação: <a href="/api/docs">/api/docs</a> · <a href="/api/v1/openapi.json">OpenAPI</a></p>
-    <form class="inline-form" data-key-form><input name="name" placeholder="Nome da chave (ex.: n8n)" required><button class="btn btn-primary">Gerar chave</button></form>
+    <section class="panel"><p>Use chaves para criar e editar receitas por integrações (Zapier, n8n, scripts, apps) e para conectar o Claude (MCP). Documentação: <a href="/api/docs">/api/docs</a> · <a href="/api/v1/openapi.json">OpenAPI</a></p>
+    <form class="inline-form" data-key-form><input name="name" placeholder="Nome da chave (ex.: n8n, Claude)" required><button class="btn btn-primary">Gerar chave</button></form>
     <div class="key-reveal" data-key-reveal hidden></div></section>
-    <table class="table table-admin"><thead><tr><th>Nome</th><th>Prefixo</th><th>Criada</th><th>Último uso</th><th></th></tr></thead><tbody data-key-rows></tbody></table>` });
+    <table class="table table-admin"><thead><tr><th>Nome</th><th>Prefixo</th><th>Criada</th><th>Último uso</th><th></th></tr></thead><tbody data-key-rows></tbody></table>
+
+    <section class="panel mcp-panel" data-mcp>
+      <h2>Conectar ao Claude (MCP)</h2>
+      <p class="hint">Com o MCP, o Claude busca, cria e edita receitas do site direto na conversa (ex.: <i>"crie uma receita de bolo de fubá como rascunho"</i>, <i>"quais receitas estão quase na 1ª página do Google?"</i>). Gere uma chave acima (ex.: "Claude"): os exemplos abaixo já aparecem com ela. A chave tem as permissões da sua conta.</p>
+      <p><b>Endereço do servidor MCP:</b> <code>${esc(mcp)}</code></p>
+      <details open><summary><b>Claude.ai</b> (site e app) — conector personalizado</summary>
+        <ol><li>Em claude.ai, abra <b>Configurações → Conectores</b> e clique em <b>Adicionar conector personalizado</b>.</li><li>Nome: <b>${esc(settings.all().siteName)}</b>. Em URL, cole o endereço abaixo (ele já leva a chave, porque o claude.ai não deixa configurar cabeçalhos):</li></ol>
+        ${snip('claudeai', `${mcp}/k/SUA_CHAVE`)}
+        <p class="hint">Trate esse endereço como uma senha. Para cortar o acesso, revogue a chave na tabela acima.</p></details>
+      <details><summary><b>Claude Code</b> (terminal)</summary>
+        ${snip('code', `claude mcp add --transport http chef ${mcp} --header "Authorization: Bearer SUA_CHAVE"`)}</details>
+      <details><summary><b>Claude Desktop</b> e outros clientes locais</summary>
+        <p class="hint">Baixe a ponte <a href="/mcp-stdio.js" download>chef-mcp-stdio.js</a> (precisa só do Node 18+), salve numa pasta e, no Claude Desktop, abra <b>Configurações → Desenvolvedor → Editar configuração</b> e acrescente:</p>
+        ${snip('desktop', JSON.stringify({ mcpServers: { chef: { command: 'node', args: ['/caminho/para/chef-mcp-stdio.js'], env: { CHEF_URL: base, CHEF_API_KEY: 'SUA_CHAVE' } } } }, null, 2))}
+        <p class="hint">Reinicie o Claude Desktop depois de salvar. Clientes que aceitam MCP por HTTP com cabeçalho podem usar direto <code>${esc(mcp)}</code> com <code>Authorization: Bearer SUA_CHAVE</code>.</p></details>
+      <p class="hint">Ferramentas e detalhes técnicos: <a href="/api/docs#mcp">/api/docs#mcp</a>.</p>
+    </section>` });
 }
 
 function usersPage({ user }) {

@@ -81,9 +81,18 @@ function createApp() {
   app.use('/api/v1/import/json', express.json({ limit: '20mb' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb', parameterLimit: 100 }));
+  // MCP: clientes que não deixam configurar cabeçalho (ex.: conectores do claude.ai) usam /mcp/k/<chave>
+  app.use((req, res, next) => {
+    const m = req.url.match(/^\/mcp\/k\/(chef_[A-Za-z0-9_-]{20,80})\/?(\?.*)?$/);
+    if (m) { req.headers.authorization = `Bearer ${m[1]}`; req.url = '/mcp'; }
+    next();
+  });
   app.use(auth.loadUser);
   app.use(ctx.middleware);
 
+  app.use('/mcp', require('./mcp').router());
+  // Ponte stdio → HTTP para clientes MCP locais (Claude Desktop): node mcp-stdio.js
+  app.get('/mcp-stdio.js', (req, res) => res.type('text/javascript').set('Content-Disposition', 'attachment; filename="chef-mcp-stdio.js"').sendFile(require('node:path').join(config.root, 'scripts', 'mcp-stdio.js')));
   app.use('/api/v1', require('./routes/api'));
   app.use('/admin', require('./routes/admin'));
   app.use('/', require('./routes/pages'));

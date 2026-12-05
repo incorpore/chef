@@ -587,8 +587,11 @@
       const box = $('[data-key-reveal]');
       box.hidden = false;
       box.innerHTML = `<p>🔑 Copie sua chave agora — ela não será exibida novamente:</p><pre><code>${esc(k.key)}</code></pre><button class="btn btn-sm" data-copy-key="${esc(k.key)}">Copiar</button>`;
+      // Exemplos do MCP já com a chave nova (só nesta tela; a chave não é guardada)
+      $$('[data-mcp-tpl]').forEach((c) => { c.textContent = c.dataset.mcpTpl.split('SUA_CHAVE').join(k.key); });
       loadKeys();
     });
+    on('[data-mcp-copy]', 'click', async (e, b) => { const t = $(`[data-mcp-code="${b.dataset.mcpCopy}"]`).textContent; if (await window.Chef.copyText(t)) toast('📋 Copiado'); else prompt('Copie:', t); });
     on('[data-copy-key]', 'click', async (e, b) => { if (await window.Chef.copyText(b.dataset.copyKey)) toast('🔑 Chave copiada'); else prompt('Copie a chave:', b.dataset.copyKey); });
     on('[data-revoke]', 'click', async (e, b) => { if (confirm('Revogar esta chave?')) { await api(`/keys/${b.dataset.revoke}`, { method: 'DELETE' }); loadKeys(); } });
     loadKeys();
