@@ -262,6 +262,12 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
 
 A lista completa com os parâmetros fica em `/api/docs#mcp`.
 
+**ChatGPT (arquivos nativos — em validação):**
+
+- Conectar: ChatGPT → Configurações → Aplicativos/Conectores → *modo desenvolvedor* → criar conector com a URL `https://SEU-SITE/mcp` e autenticação **OAuth** (o login do Chef abre e você clica em *Permitir*).
+- `testar_recebimento_arquivo` recebe uma imagem pelo mecanismo nativo do ChatGPT (`_meta["openai/fileParams"]`, objeto `{download_url, file_id, mime_type?, file_name?}`), baixa na hora pela URL temporária (só https, proteção SSRF, até 20 MB, limite de 50 megapixels, assinatura real do arquivo) e devolve tipo, tamanho, dimensões e SHA-256 — **sem gravar nada** e sem registrar a URL assinada em log.
+- A documentação da OpenAI não garante que imagens **geradas** na conversa possam ser passadas assim; por isso essa ferramenta vem primeiro, para o teste real. As ferramentas que gravam capas/galeria/lotes a partir de arquivos nativos só serão liberadas depois desse teste.
+
 **Testar na mão:**
 
 ```bash

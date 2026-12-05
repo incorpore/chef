@@ -121,6 +121,7 @@ const TOOLS = [
 ];
 
 TOOLS.push(...require('./mcp-media').TOOLS);
+TOOLS.push(...require('./mcp-files').TOOLS); // arquivos nativos do ChatGPT (openai/fileParams)
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {
@@ -192,7 +193,8 @@ async function handle(msg, req) {
       return rpcResult(msg.id, {});
     case 'tools/list':
       return rpcResult(msg.id, {
-        tools: visibleTools(req.user).map(([name, , title, description, inputSchema, annotations]) => ({ name, title, description, inputSchema, annotations: { title, ...annotations } })),
+        // _meta vai junto (ex.: "openai/fileParams", que diz ao ChatGPT quais campos são arquivos)
+        tools: visibleTools(req.user).map(([name, , title, description, inputSchema, annotations, , extra]) => ({ name, title, description, inputSchema, annotations: { title, ...annotations }, ...(extra?.meta ? { _meta: extra.meta } : {}) })),
       });
     case 'tools/call': {
       const tool = visibleTools(req.user).find((t) => t[0] === params?.name);
@@ -205,9 +207,11 @@ async function handle(msg, req) {
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
       for (const k of tool[4].required || []) if (args[k] === undefined || args[k] === '') return rpcResult(msg.id, { content: [{ type: 'text', text: `Falta o campo obrigatório "${k}".` }], isError: true });
       try {
-        const data = await tool[6](args, apiCaller(req));
+        const ctx = { audit: (action, detail) => require('./auth').audit(req, action, detail) };
+        const data = await tool[6](args, apiCaller(req), ctx);
         let text = JSON.stringify(data, null, 1);
         if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… (resposta cortada; refine a busca ou use paginação)`;
+        if (tool[7]?.structured) return rpcResult(msg.id, { content: [{ type: 'text', text }], structuredContent: data, isError: data?.status === 'erro' });
         return rpcResult(msg.id, { content: [{ type: 'text', text }], isError: false });
       } catch (e) {
         // Erros da API e das validações têm mensagem em português; falhas inesperadas vão para o log
@@ -236,7 +240,7 @@ function router() {
     const origin = req.headers.origin;
     if (origin) {
       let ok = false;
-      try { ok = new URL(origin).host === req.headers.host || /^https:\/\/(claude\.ai|[a-z0-9-]+\.claude\.ai|claude\.com)$/.test(origin); } catch { /* inválida */ }
+      try { ok = new URL(origin).host === req.headers.host || /^https:\/\/((www\.)?claude\.(ai|com)|[a-z0-9-]+\.claude\.ai|(www\.)?chatgpt\.com|[a-z0-9-]+\.(chatgpt|openai)\.com|[a-z0-9-]+\.web-sandbox\.oaiusercontent\.com)$/.test(origin); } catch { /* inválida */ }
       if (!ok) return res.status(403).json(rpcError(null, -32600, 'Origem não permitida'));
     }
     const body = req.body;
