@@ -144,7 +144,7 @@ class CallError extends Error {
 }
 
 /** Chamada interna à API REST com a mesma chave (mesmas permissões e validações). */
-function apiCaller(req) {
+function apiCaller(req, correlationId = '') {
   const port = req.socket.localPort;
   const internal = `http://127.0.0.1:${port}`;
   const base = require('./config').baseUrl || `${req.protocol}://${req.get('host')}`;
@@ -152,7 +152,7 @@ function apiCaller(req) {
     const form = typeof FormData !== 'undefined' && body instanceof FormData;
     const res = await fetch(`${internal}/api/v1${path}`, {
       method,
-      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(body && !form ? { 'content-type': 'application/json' } : {}) },
+      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(correlationId ? { 'x-correlation-id': correlationId } : {}), ...(body && !form ? { 'content-type': 'application/json' } : {}) },
       body: form ? body : body ? JSON.stringify(body) : undefined,
     });
     const text = (await res.text()).split(internal).join(base); // links absolutos com o endereço público
@@ -176,6 +176,7 @@ function instructions() {
     + 'Fotos e vídeos: informe um link (https://…) ou o arquivo em base64; links externos de imagem são baixados e otimizados pelo site; vídeos do YouTube/Vimeo/TikTok/Instagram ficam como link. '
     + 'Para fotos grátis, use buscar_fotos_gratis e depois usar_foto_gratis com o objeto "foto" escolhido. '
     + 'Para imagens geradas ou anexadas no ChatGPT, use as ferramentas "_arquivo" (definir_capa_arquivo, adicionar_foto_galeria_arquivo, definir_foto_passo_arquivo, definir_capas_lote) que recebem o arquivo direto; para lotes, comece por preparar_lote_imagens, gere UMA foto fiel por receita (sem montagens, sem texto ou marca na imagem) e envie com o título e a idempotency_key de cada item. '
+    + 'Produção de capas (controlador): obter_status_producao_fotografica → solicitar_proxima_fotografia → gere UMA imagem → concluir_fotografia (arquivo + avaliação) na mesma resposta. Se a execução parar depois da geração, na mensagem seguinte chame obter_trabalho_fotografico_pendente e depois concluir_fotografia com a MESMA imagem (não gere outra). Em dúvida, diagnosticar_producao_fotografica. '
     + 'Confirme antes de excluir. Erros vêm com mensagem em português explicando o motivo.';
 }
 
@@ -210,19 +211,29 @@ async function handle(msg, req) {
           : rpcError(msg.id, -32602, `Ferramenta desconhecida: ${params?.name}`);
       }
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
-      for (const k of tool[4].required || []) if (args[k] === undefined || args[k] === '') return rpcResult(msg.id, { content: [{ type: 'text', text: `Falta o campo obrigatório "${k}".` }], isError: true });
+      const log = require('./mcplog').start(params.name, req.user, args);
+      for (const k of tool[4].required || []) {
+        if (args[k] === undefined || args[k] === '') {
+          log.end({ status: 'negado', http: 400, code: 'parametro_obrigatorio', message: `Falta o campo obrigatório "${k}"` });
+          return rpcResult(msg.id, { content: [{ type: 'text', text: `Falta o campo obrigatório "${k}". (correlação ${log.id})` }], isError: true, _meta: { correlation_id: log.id } });
+        }
+      }
       try {
-        const ctx = { user: req.user, audit: (action, detail) => require('./auth').audit(req, action, detail) };
-        const data = await tool[6](args, apiCaller(req), ctx);
+        const ctx = { user: req.user, correlationId: log.id, audit: (action, detail) => require('./auth').audit(req, action, detail) };
+        let data = await tool[6](args, apiCaller(req, log.id), ctx);
+        if (tool[7]?.structured && data && typeof data === 'object' && !Array.isArray(data)) data = { ...data, correlacao_id: log.id };
+        log.end(data?.status === 'negado' || data?.status === 'erro'
+          ? { status: data.status, http: data.codigo_http, code: data.codigo_erro || data.codigo || '', message: data.erro || data.mensagem || '' }
+          : { status: 'ok', result: data });
         let text = JSON.stringify(data, null, 1);
         if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… (resposta cortada; refine a busca ou use paginação)`;
-        if (tool[7]?.structured) return rpcResult(msg.id, { content: [{ type: 'text', text }], structuredContent: data, isError: data?.status === 'erro' });
-        return rpcResult(msg.id, { content: [{ type: 'text', text }], isError: false });
+        if (tool[7]?.structured) return rpcResult(msg.id, { content: [{ type: 'text', text }], structuredContent: data, isError: data?.status === 'erro', _meta: { correlation_id: log.id } });
+        return rpcResult(msg.id, { content: [{ type: 'text', text }], isError: false, _meta: { correlation_id: log.id } });
       } catch (e) {
         // Erros da API e das validações têm mensagem em português; falhas inesperadas vão para o log
         const known = e instanceof CallError || (e && e.status && e.status < 500);
-        if (!known) console.error('[mcp]', params.name, e);
-        return rpcResult(msg.id, { content: [{ type: 'text', text: known ? e.message : 'Erro interno ao executar a ferramenta' }], isError: true });
+        log.end({ status: 'erro', http: e?.status || 500, code: e?.data?.codigo_erro || e?.code || (known ? '' : 'erro_interno'), message: e?.message || String(e), error: known ? null : e });
+        return rpcResult(msg.id, { content: [{ type: 'text', text: `${known ? e.message : 'Erro interno ao executar a ferramenta'} (correlação ${log.id})` }], isError: true, _meta: { correlation_id: log.id } });
       }
     }
     case 'resources/list':

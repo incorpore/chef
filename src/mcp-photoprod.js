@@ -4,12 +4,13 @@
  * onde o servidor valida estado, token, limite e idempotência. O agente não precisa (e não deve) guardar estado:
  * em caso de dúvida, chame obter_status_producao_fotografica.
  *
- * Fluxo de UMA execução:
+ * Fluxo recomendado de UMA execução:
  *  1. solicitar_proxima_fotografia (idempotency_key)  → 1 receita + token de uso único
  *  2. gere UMA imagem no gerador nativo do ChatGPT seguindo restricoes + instrucoes_fotograficas
- *  3. registrar_resultado_geracao (resultado "gerada" + arquivo_id; ou falha/recusada/desconhecido)
- *  4. olhe a imagem e registre registrar_avaliacao_fotografica (notas; aprovação só com ≥ 95, fidelidade e nenhuma rejeição obrigatória)
- *  5. se aprovada: publicar_fotografia_validada com o MESMO arquivo, codigo_receita, hash_conteudo e chave_idempotencia
+ *  3. concluir_fotografia com a imagem (arquivo) + avaliação → registra, avalia, processa e publica
+ *  Se a execução parar depois da geração: na próxima mensagem, obter_trabalho_fotografico_pendente → concluir_fotografia
+ *  com a MESMA imagem (sem gerar outra). O fluxo em etapas (registrar_resultado_geracao → registrar_avaliacao_fotografica →
+ *  publicar_fotografia_validada) continua funcionando.
  */
 const { OPENAI_FILE } = require('./mcp-files');
 
@@ -18,7 +19,9 @@ const int = (description, extra = {}) => ({ type: 'integer', description, ...ext
 const bool = (description) => ({ type: 'boolean', description });
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const IDS = { trabalho_id: str('ID do trabalho (de solicitar_proxima_fotografia)'), tentativa_id: str('ID da tentativa'), token_autorizacao: str('Token de autorização (uso único)') };
+const IDS = { trabalho_id: str('ID do trabalho (de solicitar_proxima_fotografia)'), tentativa_id: str('ID da tentativa'), token_autorizacao: str('Token de autorização (ou a credencial_retomada de obter_trabalho_fotografico_pendente)') };
+const NOTAS = { type: 'object', properties: { fidelidade: int('0–30'), realismo: int('0–25'), texturas: int('0–15'), aparencia_apetitosa: int('0–10'), iluminacao: int('0–10'), composicao: int('0–5'), ausencia_artefatos: int('0–5') }, required: ['fidelidade', 'realismo', 'texturas', 'aparencia_apetitosa', 'iluminacao', 'composicao', 'ausencia_artefatos'], additionalProperties: false };
+const HARD = { type: 'object', description: 'Marque true no que você viu na imagem', properties: { prato_incorreto: bool(''), colagem: bool(''), montagem: bool(''), ingredientes_incompativeis: bool(''), imagem_repetida: bool(''), texto_indesejado: bool(''), artefatos_evidentes: bool('') }, additionalProperties: false };
 const KEY = { idempotency_key: str('Chave única desta chamada (8–200 caracteres); repetir a mesma chamada com a mesma chave não refaz nada') };
 
 /** Erros do servidor viram resultado estruturado (motivo + código + dados úteis como a próxima autorização). */
@@ -41,18 +44,18 @@ const TOOLS = [
     WRITE, safe(async (a, call) => ({ status: 'ok', ...(await call('POST', '/producao-fotos/solicitar', a)) })), { structured: true }],
 
   ['registrar_resultado_geracao', 'admin', 'Registrar resultado da geração',
-    'Informa o que aconteceu com a geração autorizada: "gerada" (com arquivo_id = file_id da imagem), "falha" (com codigo_erro), "recusada_pelo_gerador", "desconhecido" ou "gerando" (sinal de vida que estende a reserva). Uma geração por autorização: depois de falha/recusa/desconhecido, peça nova autorização.',
-    { type: 'object', properties: { ...IDS, resultado: str('Resultado', { enum: ['gerada', 'falha', 'recusada_pelo_gerador', 'desconhecido', 'gerando'] }), arquivo_id: str('file_id da imagem gerada (obrigatório se "gerada")'), codigo_erro: str('Código do erro, se houver'), justificativa: str('Explicação curta'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'resultado', 'idempotency_key'], additionalProperties: false },
+    'Informa o que aconteceu com a geração autorizada (não transfere a imagem): "gerada" (com arquivo_id = file_id da imagem, como TEXTO), "falha" (com codigo_erro), "recusada_pelo_gerador", "desconhecido" ou "gerando" (sinal de vida que estende a reserva). Uma geração por autorização: depois de falha/recusa/desconhecido, peça nova autorização. Se a reserva já expirou mas a imagem foi gerada, use obter_trabalho_fotografico_pendente + concluir_fotografia.',
+    { type: 'object', properties: { ...IDS, resultado: str('Resultado', { enum: ['gerada', 'falha', 'recusada_pelo_gerador', 'desconhecido', 'gerando'] }), arquivo_id: str('file_id da imagem gerada, como texto (ex.: "file_000…"); obrigatório se "gerada"'), codigo_erro: str('Código do erro, se houver'), justificativa: str('Explicação curta'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'resultado', 'idempotency_key'], additionalProperties: false },
     WRITE, safe(async (a, call) => call('POST', '/producao-fotos/resultado', a)), { structured: true }],
 
   ['registrar_avaliacao_fotografica', 'admin', 'Registrar avaliação da fotografia',
     'Registra a sua avaliação visual da imagem gerada. Notas: fidelidade 0–30, realismo 0–25, texturas 0–15, aparencia_apetitosa 0–10, iluminacao 0–10, composicao 0–5, ausencia_artefatos 0–5 (nota_total = soma). Aprovar só com nota ≥ 95, fidelidade_confirmada: true e nenhuma rejeição obrigatória (prato incorreto, colagem, montagem, ingredientes incompatíveis, imagem repetida, texto indesejado, artefatos evidentes). Seja honesto: é um julgamento qualitativo. O servidor recusa aprovações incoerentes. Duas reprovações seguidas mandam a receita para revisão manual.',
     { type: 'object', properties: {
       ...IDS,
-      notas: { type: 'object', properties: { fidelidade: int('0–30'), realismo: int('0–25'), texturas: int('0–15'), aparencia_apetitosa: int('0–10'), iluminacao: int('0–10'), composicao: int('0–5'), ausencia_artefatos: int('0–5') }, required: ['fidelidade', 'realismo', 'texturas', 'aparencia_apetitosa', 'iluminacao', 'composicao', 'ausencia_artefatos'], additionalProperties: false },
+      notas: NOTAS,
       nota_total: int('Soma das notas (0–100)'),
       fidelidade_confirmada: bool('A imagem mostra exatamente o prato da receita, com ingredientes compatíveis'),
-      rejeicoes_obrigatorias: { type: 'object', description: 'Marque true no que você viu na imagem', properties: { prato_incorreto: bool(''), colagem: bool(''), montagem: bool(''), ingredientes_incompativeis: bool(''), imagem_repetida: bool(''), texto_indesejado: bool(''), artefatos_evidentes: bool('') }, additionalProperties: false },
+      rejeicoes_obrigatorias: HARD,
       resultado: str('aprovada ou rejeitada', { enum: ['aprovada', 'rejeitada'] }),
       justificativa: str('O que foi visto na imagem (mín. 20 caracteres)'),
       ...KEY,
@@ -64,6 +67,33 @@ const TOOLS = [
     { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: { ...IDS, codigo_receita: str('Código da receita (ex.: KYM9J5)'), hash_conteudo: str('hash_conteudo recebido na solicitação'), idempotency_key: str('A chave_idempotencia recebida na solicitação'), arquivo: { $ref: '#/$defs/OpenAIFile' } }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'codigo_receita', 'hash_conteudo', 'idempotency_key', 'arquivo'], additionalProperties: false },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     safe(async (a, call) => call('POST', '/producao-fotos/publicar', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
+
+  ['concluir_fotografia', 'admin', 'Concluir fotografia (registrar, avaliar e publicar)',
+    'Depois de gerar UMA imagem para a receita autorizada, envie-a aqui (parâmetro arquivo, pelo mecanismo nativo de arquivos) junto com a sua avaliação. Em uma chamada o servidor: guarda o arquivo, registra a geração (se ainda não registrada), confere autorização e receita, registra a avaliação, valida formato/dimensões/integridade/repetição, exige nota ≥ 95, aplica a marca-d\'água, converte para WebP 1536×1024, publica como capa e confirma. Imagem reprovada nunca é publicada (fica registrada como reprovada); capa existente nunca é substituída. Repetir com a mesma chave não publica de novo. Se o arquivo já estiver no servidor (arquivo_no_servidor em obter_trabalho_fotografico_pendente), pode omitir arquivo. Use os ids, token/credencial, codigo_receita, hash_conteudo e chave_idempotencia de solicitar_proxima_fotografia ou de obter_trabalho_fotografico_pendente.',
+    { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: {
+      ...IDS,
+      codigo_receita: str('Código da receita (ex.: EEV7T8)'),
+      hash_conteudo: str('hash_conteudo recebido'),
+      idempotency_key: str('A chave_idempotencia recebida'),
+      arquivo: { $ref: '#/$defs/OpenAIFile' },
+      notas: NOTAS,
+      nota_total: int('Soma das notas (0–100)'),
+      fidelidade_confirmada: bool('A imagem mostra exatamente o prato da receita, com ingredientes compatíveis'),
+      rejeicoes_obrigatorias: HARD,
+      justificativa: str('O que foi visto na imagem (mín. 20 caracteres)'),
+    }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'codigo_receita', 'hash_conteudo', 'idempotency_key'], additionalProperties: false },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    safe(async (a, call) => call('POST', '/producao-fotos/concluir', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
+
+  ['obter_trabalho_fotografico_pendente', 'admin', 'Retomar trabalho fotográfico pendente',
+    'Use no início de uma nova mensagem ou conversa quando uma execução anterior parou (por exemplo, logo depois de gerar a imagem). Devolve a receita (código, título, ingredientes, preparo), o estado, os ids, o arquivo registrado, se o arquivo já está no servidor, uma credencial_retomada (substitui o token anterior), hash_conteudo, chave_idempotencia, a avaliação existente, a próxima ação e o prazo. NÃO cria autorização nova e não consome saldo. Se o arquivo só existe no ChatGPT, envie a MESMA imagem com concluir_fotografia — não gere outra.',
+    { type: 'object', properties: { trabalho_id: str('Opcional: ID do trabalho'), codigo_receita: str('Opcional: código da receita (ex.: EEV7T8)'), ...KEY }, required: ['idempotency_key'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', '/producao-fotos/pendente', a)), { structured: true }],
+
+  ['diagnosticar_producao_fotografica', 'admin', 'Diagnosticar produção de fotos',
+    'Diagnóstico completo: estado do controlador, trabalhos ativos e interrompidos (retomáveis), última operação e último erro real (com ID de correlação), validade de reservas e credenciais, armazenamento, processamento de imagens, integridade do banco, problemas de transferência de arquivo e a próxima ação recomendada. Não mostra credenciais.',
+    { type: 'object', properties: {}, additionalProperties: false }, READ,
+    safe(async (a, call) => call('GET', '/producao-fotos/diagnostico')), { structured: true }],
 
   ['recuperar_trabalhos_interrompidos', 'admin', 'Recuperar trabalhos interrompidos',
     'Trata reservas expiradas e trabalhos interrompidos: reconcilia publicações (nunca repete uma concluída), conclui publicações interrompidas a partir do arquivo já aprovado, pula receitas excluídas ou que ganharam capa, e devolve as demais para a fila. Não devolve saldo de gerações.',

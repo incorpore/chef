@@ -544,6 +544,9 @@ router.post('/producao-fotos/solicitar', auth.requireAdmin, (req, res) => res.js
 router.post('/producao-fotos/resultado', auth.requireAdmin, (req, res) => res.json(photo().recordGeneration(pctx(req), req.body || {})));
 router.post('/producao-fotos/avaliacao', auth.requireAdmin, (req, res) => res.json(photo().recordReview(pctx(req), req.body || {})));
 router.post('/producao-fotos/publicar', auth.requireAdmin, async (req, res) => res.json(await photo().publish(pctx(req), req.body || {})));
+router.post('/producao-fotos/pendente', auth.requireAdmin, (req, res) => res.json(photo().pending(pctx(req), req.body || {})));
+router.post('/producao-fotos/concluir', auth.requireAdmin, async (req, res) => res.json(await photo().complete(pctx(req), req.body || {})));
+router.get('/producao-fotos/diagnostico', auth.requireAdmin, async (req, res) => res.json(await photo().diagnose()));
 router.post('/producao-fotos/recuperar', auth.requireAdmin, (req, res) => res.json({ status: 'ok', ...photo().recover({ actor: req.user.email }) }));
 router.post('/producao-fotos/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.pausar', String(req.body?.motivo || '').slice(0, 200)); res.json(photo().setPaused(pctx(req), true, req.body?.motivo)); });
 router.post('/producao-fotos/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.retomar'); res.json(photo().setPaused(pctx(req), false)); });
@@ -1193,7 +1196,7 @@ router.use((err, req, res, _next) => {
   else if (/UNIQUE constraint/.test(err.message || '')) { status = 409; message = 'Já existe um registro com esses dados'; }
   else if (/SQLITE|constraint/i.test(err.message || '')) { status = 400; message = 'Dados inválidos'; }
   if (status >= 500) {
-    console.error(`[api] ${req.method} ${req.originalUrl}`, err);
+    console.error(`[api] ${req.method} ${req.path}${req.get('x-correlation-id') ? ` correlacao=${String(req.get('x-correlation-id')).slice(0, 40)}` : ''}`, err);
     message = 'Erro interno';
   }
   res.status(status).json({ error: message, ...(status < 500 && err.extra && typeof err.extra === 'object' ? err.extra : {}) });

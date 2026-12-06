@@ -29,6 +29,7 @@ const MAX_REJECTIONS = 2; // reprovações visuais seguidas → revisão manual
 const CIRCUIT_FAILURES = 3; // falhas técnicas seguidas → pausa temporária
 const CIRCUIT_MIN = 60;
 const MAX_ATTEMPTS = 4; // tentativas por receita antes de "failed"
+const RECOVERY_GRACE_H = 24; // imagem gerada numa autorização que expirou ainda pode ser concluída (sem nova geração) por até 24 h
 const SCORE_MAX = { fidelidade: 30, realismo: 25, texturas: 15, aparencia_apetitosa: 10, iluminacao: 10, composicao: 5, ausencia_artefatos: 5 };
 const HARD_FAILS = { prato_incorreto: 'Prato incorreto', colagem: 'Colagem', montagem: 'Montagem', ingredientes_incompativeis: 'Ingredientes incompatíveis', imagem_repetida: 'Imagem repetida', texto_indesejado: 'Texto indesejado', artefatos_evidentes: 'Artefatos visuais evidentes' };
 
@@ -48,7 +49,7 @@ const TRANSITIONS = {
   approved: ['uploading', 'retry_wait', 'skipped', 'blocked'],
   uploading: ['completed', 'approved', 'retry_wait', 'skipped', 'failed'],
   rejected: ['retry_wait', 'manual_review'],
-  retry_wait: ['reserved', 'skipped', 'blocked', 'failed'],
+  retry_wait: ['reserved', 'generated', 'approved', 'skipped', 'blocked', 'failed'], // generated/approved: retomada de tentativa expirada (sem nova geração)
   blocked: ['pending', 'skipped'],
   manual_review: ['pending', 'skipped', 'blocked'],
   failed: ['pending'],
@@ -207,7 +208,9 @@ function recover({ actor = 'recuperação automática', startup = false } = {}) 
         out.puladas++;
         continue;
       }
-      move(d, job, job.attempts >= MAX_ATTEMPTS ? 'failed' : 'retry_wait', { actor, attempt: at?.id, detail: 'reserva expirou', set: { next_attempt_at: sql(backoffMs(job.attempts)), last_error: 'reserva_expirada' } });
+      // A imagem pode ter sido gerada: a receita fica reservada para retomada (sem nova geração) durante o período de graça
+      const graceMs = at ? Date.parse(iso(at.authorized_at)) + RECOVERY_GRACE_H * 3600e3 - _test.now() : 0;
+      move(d, job, job.attempts >= MAX_ATTEMPTS ? 'failed' : 'retry_wait', { actor, attempt: at?.id, detail: 'reserva expirou (pode ser retomada com a imagem já gerada)', set: { next_attempt_at: sql(Math.max(backoffMs(job.attempts), graceMs)), last_error: 'reserva_expirada' } });
       out.detalhes.push(`${job.recipe_code}: reserva expirou (${at ? at.state : 'sem tentativa'})`);
     }
     // Fila: receitas excluídas, despublicadas ou que ganharam capa por outro processo
@@ -340,13 +343,27 @@ function requestNext(ctx, a = {}) {
       hash_conteudo: hash,
       chave_idempotencia: `pub_${attemptId}`,
       reserva_expira_em: iso(until),
+      proximo_passo: 'Gere UMA imagem e, na MESMA resposta, chame concluir_fotografia com o arquivo gerado e a sua avaliação. Se a execução for interrompida, na próxima mensagem use obter_trabalho_fotografico_pendente (não gere outra imagem).',
     };
     idemSet(d, 'solicitar', key, result);
     return result;
   }, { immediate: true });
 }
 
+/** Parâmetros de texto: aceita string (ou número), recusa objetos/listas com erro explicativo. */
+function str(v, name, { required = true, max = 200 } = {}) {
+  if (v === undefined || v === null || v === '') { if (required) throw err(400, 'parametro_obrigatorio', `Informe ${name}`); return ''; }
+  if (typeof v === 'number') v = String(v);
+  if (typeof v !== 'string') throw err(400, 'parametro_invalido', `${name} deve ser texto (recebido: ${Array.isArray(v) ? 'lista' : typeof v})`);
+  return v.trim().slice(0, max);
+}
+/** file_id como texto comum; se vier o objeto de arquivo do ChatGPT, usa só o file_id (os bytes não são necessários aqui). */
+function fileIdOf(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.file_id === 'string') return v.file_id.trim().slice(0, 200);
+  return str(v, 'arquivo_id', { required: false });
+}
 function checkToken(d, a) {
+  a = { ...a, trabalho_id: str(a.trabalho_id, 'trabalho_id', { max: 60 }), tentativa_id: str(a.tentativa_id, 'tentativa_id', { max: 60 }), token_autorizacao: str(a.token_autorizacao, 'token_autorizacao') };
   const job = getJob(d, a.trabalho_id);
   const at = getAttempt(d, a.tentativa_id);
   if (!job || !at || at.job_id !== job.id) throw err(404, 'tentativa_inexistente', 'Trabalho ou tentativa não encontrados (ou a tentativa não pertence a este trabalho)');
@@ -363,12 +380,27 @@ function recordGeneration(ctx, a = {}) {
   if (prev) return prev;
   const RES = ['gerando', 'gerada', 'falha', 'recusada_pelo_gerador', 'desconhecido'];
   if (!RES.includes(a.resultado)) throw err(400, 'resultado_invalido', `resultado deve ser: ${RES.join(', ')}`);
+  const fileId = fileIdOf(a.arquivo_id);
+  const why = str(a.justificativa, 'justificativa', { required: false, max: 300 });
+  recover(); // reserva vencida vira "retomável" antes de decidir
   return db.tx(() => {
     const { job, at } = checkToken(d, a);
-    if (!['authorized', 'generating'].includes(at.state)) throw err(409, 'token_usado', `Esta autorização já foi usada (tentativa ${at.state}). Uma geração por autorização: peça a próxima com solicitar_proxima_fotografia.`);
+    // Retomada: a reserva expirou, mas a imagem foi gerada para esta tentativa (sem nova autorização, sem contar de novo)
+    if (a.resultado === 'gerada' && at.state === 'unknown') {
+      const rec = recoverable(d, job, at);
+      if (!rec.ok) throw err(409, 'nao_retomavel', `Esta tentativa não pode mais ser retomada: ${rec.motivo}`);
+      if (!fileId) throw err(400, 'arquivo_id_obrigatorio', 'Informe arquivo_id (file_id da imagem gerada no ChatGPT, como texto)');
+      setAttempt(d, at.id, { state: 'generated', generated_at: sql(), file_id: fileId, error_code: '' });
+      move(d, job, 'generated', { actor, attempt: at.id, detail: 'retomada após reserva expirada', set: { reserved_until: sql(RESERVE_MIN * 60e3), heartbeat_at: sql(), worker_id: actor, reservation_token_hash: at.auth_token_hash, last_error: '' } });
+      const out = { status: 'ok', estado: 'generated', retomada: true, proximo_passo: 'Conclua com concluir_fotografia (arquivo + avaliação), ou avalie com registrar_avaliacao_fotografica.' };
+      audit(d, { job: job.id, attempt: at.id, event: 'geracao.gerada', detail: `retomada; arquivo ${fileId}`, actor });
+      idemSet(d, 'resultado', key, out);
+      return out;
+    }
+    if (['unknown', 'interrupted'].includes(at.state) && at.error_code === 'reserva_expirada') throw err(410, 'reserva_expirada', 'A reserva desta autorização expirou. Se a imagem já foi gerada, conclua sem gerar outra: obter_trabalho_fotografico_pendente → concluir_fotografia (ou registre "gerada" com o arquivo_id).');
+    if (!['authorized', 'generating'].includes(at.state)) throw err(409, at.state === 'generated' && at.file_id === fileId ? 'ja_registrada' : 'token_usado', at.state === 'generated' && at.file_id === fileId ? 'Esta geração já estava registrada com este arquivo. Próximo passo: concluir_fotografia.' : `Esta autorização já foi usada (tentativa ${at.state}). Uma geração por autorização: veja obter_trabalho_fotografico_pendente.`);
     if (!['generation_authorized', 'generating'].includes(job.state)) throw err(409, 'estado_invalido', `O trabalho está em "${job.state}"; não aceita resultado de geração`);
-    if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; rode recuperar_trabalhos_interrompidos e peça nova autorização');
-    const why = String(a.justificativa || '').slice(0, 300);
+    if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; use obter_trabalho_fotografico_pendente para retomar');
     let out;
     if (a.resultado === 'gerando') {
       const cap = sql(Date.parse(iso(at.authorized_at)) - _test.now() + MAX_RESERVATION_H * 3600e3);
@@ -378,13 +410,12 @@ function recordGeneration(ctx, a = {}) {
       setAttempt(d, at.id, { state: 'generating' });
       out = { status: 'ok', estado: 'generating', reserva_expira_em: iso(until) };
     } else if (a.resultado === 'gerada') {
-      const fileId = String(a.arquivo_id || '').trim().slice(0, 200);
-      if (!fileId) throw err(400, 'arquivo_id_obrigatorio', 'Informe arquivo_id (file_id da imagem gerada no ChatGPT)');
+      if (!fileId) throw err(400, 'arquivo_id_obrigatorio', 'Informe arquivo_id (file_id da imagem gerada no ChatGPT, como texto)');
       setAttempt(d, at.id, { state: 'generated', generated_at: sql(), file_id: fileId });
       move(d, job, 'generated', { actor, attempt: at.id, detail: why, set: { reserved_until: sql(RESERVE_MIN * 60e3), heartbeat_at: sql() } });
-      out = { status: 'ok', estado: 'generated', proximo_passo: 'Avalie a imagem com registrar_avaliacao_fotografica (critérios e nota mínima 95/100).' };
+      out = { status: 'ok', estado: 'generated', proximo_passo: 'Conclua com concluir_fotografia (envie o arquivo + a avaliação) — ou avalie com registrar_avaliacao_fotografica e publique com publicar_fotografia_validada.' };
     } else {
-      const code = a.resultado === 'recusada_pelo_gerador' ? 'recusa_gerador' : a.resultado === 'desconhecido' ? 'resultado_desconhecido' : String(a.codigo_erro || 'falha_geracao').slice(0, 60);
+      const code = a.resultado === 'recusada_pelo_gerador' ? 'recusa_gerador' : a.resultado === 'desconhecido' ? 'resultado_desconhecido' : (str(a.codigo_erro, 'codigo_erro', { required: false, max: 60 }) || 'falha_geracao');
       setAttempt(d, at.id, { state: a.resultado === 'desconhecido' ? 'unknown' : 'failed', error_code: code, rejection_reason: why });
       const final = job.attempts >= MAX_ATTEMPTS;
       move(d, job, final ? 'failed' : 'retry_wait', { actor, attempt: at.id, detail: `${code}${why ? `: ${why}` : ''}`, set: { next_attempt_at: sql(backoffMs(job.attempts)), last_error: code } });
@@ -404,26 +435,41 @@ function recordReview(ctx, a = {}) {
   const d = db.get();
   const prev = idemGet(d, 'avaliacao', key);
   if (prev) return prev;
-  const n = a.notas || {};
-  for (const [k, max] of Object.entries(SCORE_MAX)) {
-    if (!Number.isInteger(n[k]) || n[k] < 0 || n[k] > max) throw err(400, 'nota_invalida', `notas.${k} deve ser um inteiro de 0 a ${max}`);
-  }
-  const total = Object.keys(SCORE_MAX).reduce((s, k) => s + n[k], 0);
-  if (a.nota_total !== total) throw err(400, 'nota_total_incoerente', `nota_total (${a.nota_total}) não confere com a soma das notas (${total})`);
-  const hard = Object.keys(HARD_FAILS).filter((k) => a.rejeicoes_obrigatorias?.[k] === true);
-  const just = String(a.justificativa || '').trim();
-  if (just.length < 20) throw err(400, 'justificativa_obrigatoria', 'Escreva uma justificativa (mínimo 20 caracteres) descrevendo o que foi visto na imagem');
   if (!['aprovada', 'rejeitada'].includes(a.resultado)) throw err(400, 'resultado_invalido', 'resultado deve ser "aprovada" ou "rejeitada"');
-  const can = total >= MIN_SCORE && a.fidelidade_confirmada === true && !hard.length;
-  if (a.resultado === 'aprovada' && !can) {
-    const why = [total < MIN_SCORE && `nota ${total} < ${MIN_SCORE}`, a.fidelidade_confirmada !== true && 'fidelidade à receita não confirmada', hard.length && `rejeição obrigatória: ${hard.map((k) => HARD_FAILS[k]).join(', ')}`].filter(Boolean).join('; ');
-    throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${why}. Registre como "rejeitada".`);
-  }
+  const v = validateReview(a);
+  if (a.resultado === 'aprovada' && !v.can) throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${v.why}. Registre como "rejeitada".`);
   return db.tx(() => {
     const { job, at } = checkToken(d, a);
     if (at.state !== 'generated') throw err(409, 'estado_invalido', `A tentativa está em "${at.state}"; só imagens geradas (e ainda não avaliadas) podem ser avaliadas`);
     if (job.state !== 'generated') throw err(409, 'estado_invalido', `O trabalho está em "${job.state}"`);
-    if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou');
+    if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; use obter_trabalho_fotografico_pendente para retomar');
+    const out = applyReview(d, job, at, v, a.resultado, actor);
+    idemSet(d, 'avaliacao', key, out);
+    return out;
+  }, { immediate: true });
+}
+
+/** Valida notas, soma, rejeições obrigatórias e justificativa (sem gravar nada). */
+function validateReview(a) {
+  const n = a.notas && typeof a.notas === 'object' ? a.notas : {};
+  for (const [k, max] of Object.entries(SCORE_MAX)) {
+    if (!Number.isInteger(n[k]) || n[k] < 0 || n[k] > max) throw err(400, 'nota_invalida', `notas.${k} deve ser um inteiro de 0 a ${max}`);
+  }
+  const total = Object.keys(SCORE_MAX).reduce((acc, k) => acc + n[k], 0);
+  if (a.nota_total !== total) throw err(400, 'nota_total_incoerente', `nota_total (${a.nota_total}) não confere com a soma das notas (${total})`);
+  if (typeof a.fidelidade_confirmada !== 'boolean') throw err(400, 'fidelidade_obrigatoria', 'Informe fidelidade_confirmada (true ou false)');
+  const hard = Object.keys(HARD_FAILS).filter((k) => a.rejeicoes_obrigatorias?.[k] === true);
+  const just = str(a.justificativa, 'justificativa', { required: false, max: 1000 });
+  if (just.length < 20) throw err(400, 'justificativa_obrigatoria', 'Escreva uma justificativa (mínimo 20 caracteres) descrevendo o que foi visto na imagem');
+  const can = total >= MIN_SCORE && a.fidelidade_confirmada === true && !hard.length;
+  const why = [total < MIN_SCORE && `nota ${total} < ${MIN_SCORE}`, a.fidelidade_confirmada !== true && 'fidelidade à receita não confirmada', hard.length && `rejeição obrigatória: ${hard.map((k) => HARD_FAILS[k]).join(', ')}`].filter(Boolean).join('; ');
+  return { n, total, hard, just, can, why, fidelidade: a.fidelidade_confirmada === true };
+}
+/** Grava a avaliação e move o trabalho (generated → validating → approved | rejected → retry_wait/manual_review). Dentro de transação. */
+function applyReview(d, job, at, v, resultado, actor) {
+  const { n, total, hard, just } = v;
+  const a = { resultado, fidelidade_confirmada: v.fidelidade };
+  {
     move(d, job, 'validating', { actor, attempt: at.id });
     d.prepare('INSERT INTO photo_quality_reviews (attempt_id, fidelity, realism, textures, appetizing, lighting, composition, no_artifacts, total, fidelity_confirmed, hard_failures, result, justification, reviewer, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(at.id, n.fidelidade, n.realismo, n.texturas, n.aparencia_apetitosa, n.iluminacao, n.composicao, n.ausencia_artefatos, total, a.fidelidade_confirmada === true ? 1 : 0, JSON.stringify(hard), a.resultado, just.slice(0, 1000), actor, sql());
@@ -441,9 +487,8 @@ function recordReview(ctx, a = {}) {
       out = { status: 'ok', estado: job.state, nota_total: total, revisao_manual: manual, proximo_passo: manual ? 'Receita enviada para revisão manual; a próxima solicitação pega outra receita.' : 'Peça nova autorização com solicitar_proxima_fotografia.' };
     }
     audit(d, { job: job.id, attempt: at.id, event: `avaliacao.${a.resultado}`, detail: `nota ${total}`, actor });
-    idemSet(d, 'avaliacao', key, out);
     return out;
-  }, { immediate: true });
+  }
 }
 
 /** Grava a publicação (arquivo preparado → uploads, registros, capa só se estiver vazia). Dentro de transação. */
@@ -515,8 +560,15 @@ async function publish(ctx, a = {}) {
   }, { immediate: true });
   if (claim.done) return claim.done;
   if (claim.fail) throw claim.fail; // o estado (pulado / nova tentativa) já foi gravado
-  const { job, at } = claim;
+  return publishCore(actor, claim.job, claim.at, { arquivo: a.arquivo, key: a.idempotency_key });
+}
 
+/**
+ * Núcleo da publicação (trabalho já em "uploading"): obtém o arquivo (recebido agora, já recebido ou guardado no servidor),
+ * valida, processa, publica e confirma. Falha técnica devolve o trabalho para "approved" (dá para repetir com o mesmo arquivo).
+ */
+async function publishCore(actor, job, at, { arquivo = null, file: given = null, key }) {
+  const d = db.get();
   // Falha durante o processamento da imagem: devolve o trabalho para "approved" (pode tentar publicar de novo o mesmo arquivo)
   const failBack = (e, { technical = true, reject = false } = {}) => {
     db.tx(() => {
@@ -537,13 +589,15 @@ async function publish(ctx, a = {}) {
 
   let processed;
   try {
-    const { receive } = require('./mcp-files');
-    let file;
-    try { file = await receive(a.arquivo); } catch (e) { throw Object.assign(e, { code: e.status === 415 ? 'imagem_corrompida' : 'download_falhou', reject: e.status === 415 }); }
+    let file = given;
+    if (!file && arquivo) {
+      try { file = await require('./mcp-files').receive(arquivo); } catch (e) { throw Object.assign(e, { code: e.status === 415 ? 'imagem_corrompida' : e.status === 410 ? 'reenvio_necessario' : 'download_falhou', reject: e.status === 415 }); }
+    }
+    if (!file) file = await loadOriginal(at);
+    if (!file) throw err(409, 'arquivo_necessario', 'O arquivo desta tentativa não está no servidor. Reenvie a imagem pelo parâmetro "arquivo" (o servidor não consegue buscar arquivos do ChatGPT só pelo file_id).');
     const ratio = file.width / file.height;
     if (ratio < 1.4 || ratio > 1.6 || file.width < 1200) throw Object.assign(err(422, 'proporcao_invalida', `A imagem precisa ser horizontal 3:2 (1536 × 1024 de preferência); recebida ${file.width} × ${file.height}`), { reject: true });
-    const { originals } = dirs();
-    fs.writeFileSync(path.join(originals, `${at.id}.${file.mime.split('/')[1] || 'bin'}`), file.buffer); // original preservado
+    if (!file.stored) storeOriginal(at, file); // original preservado (permite retomar sem reenviar)
     processed = await processForPublication(file.buffer);
     const dup = require('./imagepipe').duplicates({ sha256Original: file.sha256, phash: processed.phash }, { excludeRecipeId: null });
     const exact = dup.exact[0];
@@ -606,9 +660,289 @@ async function publish(ctx, a = {}) {
   require('./cache').bump();
   try { require('./images').warm(url.replace('/uploads/', '')); } catch { /* miniaturas são opcionais */ }
   const result = { status: ok ? 'ok' : 'erro', receita: { codigo: r?.code, titulo: r?.title, url: r ? `/receita/${r.slug}` : null }, capa: url, confirmado: ok, largura: processed.width, altura: processed.height, tamanho_bytes: processed.size, marca_dagua: true, formato: 'webp', nota_avaliacao: at.visual_score };
-  db.tx(() => idemSet(d, 'publicar', a.idempotency_key, result));
+  db.tx(() => idemSet(d, 'publicar', key, result));
   return result;
 }
+
+// ---------------- arquivo guardado no servidor ----------------
+const EXT = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' };
+/** Guarda o original recebido (armazenamento temporário + preservação). Lança falha_armazenamento se não conseguir. */
+function storeOriginal(at, file) {
+  try {
+    fault('armazenamento');
+    const { originals } = dirs();
+    const f = path.join(originals, `${at.id}.${EXT[file.mime] || 'bin'}`);
+    fs.writeFileSync(`${f}.part`, file.buffer);
+    fs.renameSync(`${f}.part`, f);
+    setAttemptTx(at.id, { file_sha256: file.sha256 });
+    file.stored = true;
+  } catch (e) {
+    throw err(424, 'falha_armazenamento', `Não foi possível guardar o arquivo no servidor (${String(e.code || e.message).slice(0, 60)}). Nada foi publicado; reenvie o arquivo.`);
+  }
+}
+/** Lê o original guardado desta tentativa (confere o SHA-256 registrado). */
+async function loadOriginal(at) {
+  const f = originalFile(at.id);
+  if (!f) return null;
+  const buffer = fs.readFileSync(f);
+  const hash = sha256buf(buffer);
+  if (at.file_sha256 && hash !== at.file_sha256) return null;
+  const meta = await require('sharp')(buffer, { failOn: 'error' }).metadata().catch(() => null);
+  if (!meta?.width) return null;
+  return { buffer, sha256: hash, width: meta.width, height: meta.height, mime: `image/${meta.format === 'jpeg' ? 'jpeg' : meta.format}`, stored: true };
+}
+const hasOriginal = (at) => !!(at.file_sha256 && originalFile(at.id));
+
+/** A tentativa expirou mas pode ser concluída com a imagem já gerada? (sem nova autorização) */
+function recoverable(d, job, at) {
+  if (!['unknown', 'interrupted'].includes(at.state) || at.error_code !== 'reserva_expirada') return { ok: false, motivo: `a tentativa está em "${at.state}"` };
+  if (job.state !== 'retry_wait') return { ok: false, motivo: `o trabalho está em "${job.state}"` };
+  if (Date.parse(iso(at.authorized_at)) + RECOVERY_GRACE_H * 3600e3 < _test.now()) return { ok: false, motivo: `passaram mais de ${RECOVERY_GRACE_H} h desde a autorização` };
+  const last = d.prepare('SELECT id FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(job.id);
+  if (last.id !== at.id) return { ok: false, motivo: 'já existe uma tentativa mais nova para esta receita' };
+  const other = d.prepare(`SELECT id, recipe_code FROM photo_jobs WHERE state IN (${ACTIVE.map(() => '?').join(',')}) AND id != ?`).get(...ACTIVE, job.id);
+  if (other) return { ok: false, motivo: `outra execução está ativa (#${other.recipe_code}); conclua-a primeiro`, ocupado: true };
+  return { ok: true };
+}
+
+/** Próxima ação permitida para um trabalho/tentativa (texto para o agente). */
+function nextAction(d, job, at) {
+  const stored = at && hasOriginal(at);
+  if (!at || TERMINAL.includes(job.state)) return { acao: 'nenhuma', texto: job.state === 'completed' ? 'Já publicada.' : `Trabalho encerrado (${job.state}).` };
+  const rec = at && recoverable(d, job, at);
+  if (['authorized', 'generating'].includes(at.state)) return { acao: 'concluir_fotografia', texto: 'Se a imagem JÁ foi gerada para esta receita, envie-a com concluir_fotografia (arquivo + avaliação). Se ainda não foi gerada, gere UMA imagem e depois chame concluir_fotografia.' };
+  if (at.state === 'generated') return { acao: 'concluir_fotografia', texto: `Envie a imagem gerada (arquivo ${at.file_id || 'registrado'}) e a avaliação com concluir_fotografia.` };
+  if (at.state === 'approved') return { acao: 'concluir_fotografia', texto: stored ? 'A imagem aprovada já está no servidor: chame concluir_fotografia SEM arquivo para publicar.' : 'Imagem aprovada: chame concluir_fotografia com o mesmo arquivo para publicar.' };
+  if (at.state === 'uploading') return { acao: 'recuperar_trabalhos_interrompidos', texto: 'Publicação em andamento ou interrompida: aguarde ou rode recuperar_trabalhos_interrompidos (conclui a partir do arquivo guardado).' };
+  if (rec?.ok) return { acao: 'concluir_fotografia', texto: `A reserva expirou, mas dá para concluir sem nova geração até ${new Date(Date.parse(iso(at.authorized_at)) + RECOVERY_GRACE_H * 3600e3).toISOString()}: ${stored ? 'o arquivo já está no servidor (chame concluir_fotografia sem arquivo).' : 'envie a MESMA imagem gerada com concluir_fotografia. Não gere outra.'}` };
+  if (rec && !rec.ok && rec.ocupado) return { acao: 'aguardar', texto: rec.motivo };
+  return { acao: 'solicitar_proxima_fotografia', texto: `Nada a retomar nesta tentativa (${at.state}${rec?.motivo ? `: ${rec.motivo}` : ''}).` };
+}
+
+/**
+ * Retomada segura em outra mensagem/conversa: devolve os dados do trabalho e uma NOVA credencial para a mesma tentativa
+ * (a anterior deixa de valer). Não cria autorização de geração e não consome saldo.
+ */
+function pending(ctx, a = {}) {
+  const key = needKey(a.idempotency_key);
+  const actor = actorOf(ctx);
+  recover();
+  const d = db.get();
+  const prev = idemGet(d, 'pendente', key);
+  if (prev) return prev;
+  return db.tx(() => {
+    let job = null;
+    const jid = str(a.trabalho_id, 'trabalho_id', { required: false, max: 60 });
+    const code = str(a.codigo_receita, 'codigo_receita', { required: false, max: 16 }).toUpperCase().replace(/^#/, '');
+    if (jid) job = getJob(d, jid);
+    else if (code) job = d.prepare('SELECT * FROM photo_jobs WHERE recipe_code = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1').get(code);
+    else {
+      job = d.prepare(`SELECT * FROM photo_jobs WHERE state IN (${ACTIVE.map(() => '?').join(',')}) LIMIT 1`).get(...ACTIVE);
+      if (!job) { // a mais recente que ainda pode ser retomada
+        for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' ORDER BY updated_at DESC LIMIT 10").all()) {
+          const at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(j.id);
+          if (at && recoverable(d, j, at).ok) { job = j; break; }
+        }
+      }
+    }
+    if (!job) throw err(404, 'nada_pendente', 'Nenhum trabalho fotográfico pendente para retomar. Use solicitar_proxima_fotografia para começar outro.');
+    const at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(job.id);
+    const rec = require('./recipes').getById(job.recipe_id);
+    const next = nextAction(d, job, at);
+    let token = null;
+    if (at && next.acao === 'concluir_fotografia') { // nova credencial para a MESMA tentativa (não é nova autorização)
+      token = crypto.randomBytes(32).toString('base64url');
+      setAttempt(d, at.id, { auth_token_hash: sha(token) });
+      if (ACTIVE.includes(job.state)) d.prepare('UPDATE photo_jobs SET reservation_token_hash = ? WHERE id = ?').run(sha(token), job.id);
+      audit(d, { job: job.id, attempt: at.id, event: 'credencial.reemitida', detail: 'retomada (credencial anterior invalidada; nenhuma autorização nova)', actor });
+    }
+    const review = at && d.prepare('SELECT fidelity fidelidade, realism realismo, textures texturas, appetizing aparencia_apetitosa, lighting iluminacao, composition composicao, no_artifacts ausencia_artefatos, total nota_total, fidelity_confirmed fidelidade_confirmada, hard_failures rejeicoes, result resultado, justification justificativa FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
+    const out = {
+      status: 'ok',
+      trabalho_id: job.id,
+      tentativa_id: at?.id || null,
+      codigo_receita: job.recipe_code,
+      titulo: rec?.title || job.recipe_title,
+      ingredientes: rec ? (rec.ingredients || []).map((i) => i.raw || [i.quantity, i.unit, i.name].filter(Boolean).join(' ')) : [],
+      modo_de_preparo: rec ? (rec.steps || []).map((x, i) => `${i + 1}. ${x.text || x}`) : [],
+      estado_trabalho: job.state,
+      estado_tentativa: at?.state || null,
+      arquivo_id: at?.file_id || null,
+      arquivo_no_servidor: !!(at && hasOriginal(at)),
+      credencial_retomada: token,
+      hash_conteudo: job.content_hash,
+      chave_idempotencia: at?.publish_key || null,
+      avaliacao: review ? { ...review, fidelidade_confirmada: !!review.fidelidade_confirmada, rejeicoes: JSON.parse(review.rejeicoes || '[]') } : null,
+      proxima_acao: next.acao,
+      instrucao: next.texto,
+      reserva_expira_em: iso(job.reserved_until),
+      retomavel_ate: at ? new Date(Date.parse(iso(at.authorized_at)) + RECOVERY_GRACE_H * 3600e3).toISOString() : null,
+      observacao: 'Esta retomada não cria autorização nova nem consome saldo. Use credencial_retomada no lugar do token anterior (que deixou de valer).',
+    };
+    idemSet(d, 'pendente', key, out);
+    return out;
+  }, { immediate: true });
+}
+
+/**
+ * Conclusão em UMA chamada depois da geração: guarda o arquivo, registra a geração (se faltar), valida autorização e receita,
+ * registra a avaliação, valida a imagem, aplica marca-d'água, converte para WebP 1536×1024, publica e confirma.
+ * Imagem reprovada nunca é publicada; capa existente nunca é substituída.
+ */
+async function complete(ctx, a = {}) {
+  const actor = actorOf(ctx);
+  const d = db.get();
+  const key = str(a.idempotency_key, 'idempotency_key');
+  recover();
+  // 1) Pré-checagem sem gravar nada (não baixa arquivo com credencial errada)
+  const pre = (() => {
+    const { job, at } = checkToken(d, a);
+    if (key !== at.publish_key) throw err(400, 'chave_idempotencia_invalida', 'Use a chave_idempotencia desta tentativa (de solicitar_proxima_fotografia ou obter_trabalho_fotografico_pendente)');
+    if (at.state === 'published') return { done: { status: 'ok', idempotente: true, receita: job.recipe_code, capa: at.cover_url, confirmado: true, observacao: 'Já publicada; nada foi repetido.' } };
+    const saved = idemGet(d, 'concluir', key);
+    if (saved) return { done: saved };
+    if (controller(d).state === 'paused') throw err(423, 'producao_pausada', 'Produção pausada pelo administrador; nada foi publicado');
+    if (str(a.codigo_receita, 'codigo_receita', { max: 16 }).toUpperCase().replace(/^#/, '') !== job.recipe_code) throw err(409, 'codigo_divergente', `codigo_receita não confere com o trabalho (#${job.recipe_code})`);
+    if (str(a.hash_conteudo, 'hash_conteudo', { max: 100 }) !== job.content_hash) throw err(409, 'hash_divergente', 'hash_conteudo não confere com o emitido para este trabalho');
+    const fresh = ['authorized', 'generating', 'generated', 'approved'].includes(at.state) && ACTIVE.includes(job.state) && job.reserved_until >= sql();
+    const rec = !fresh && recoverable(d, job, at);
+    if (!fresh && !rec.ok) {
+      if (ACTIVE.includes(job.state) && job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; use obter_trabalho_fotografico_pendente');
+      throw err(409, at.state === 'rejected' ? 'imagem_rejeitada' : 'estado_invalido', at.state === 'rejected' ? 'Esta tentativa foi reprovada; imagens reprovadas não são publicadas.' : `Esta tentativa não pode ser concluída (${at.state}${rec?.motivo ? `: ${rec.motivo}` : ''})`);
+    }
+    const fid = a.arquivo && typeof a.arquivo === 'object' ? a.arquivo.file_id : null;
+    if (fid && at.file_id && String(fid) !== at.file_id) throw err(409, 'arquivo_divergente', `Este não é o arquivo registrado para esta tentativa (${at.file_id})`);
+    if (!a.arquivo && !hasOriginal(at)) throw err(409, 'arquivo_necessario', 'O arquivo desta tentativa não está no servidor: envie a imagem gerada no parâmetro "arquivo" (o servidor não consegue buscar arquivos do ChatGPT só pelo file_id).');
+    const v = at.state === 'approved' || (at.state === 'interrupted' && d.prepare("SELECT 1 FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(at.id)) ? null : validateReview(a);
+    return { job, at, v };
+  })();
+  if (pre.done) return pre.done;
+  let { at } = pre;
+
+  // 2) Recebe e guarda o arquivo ANTES de mudar estado (se cair depois, dá para retomar sem reenviar)
+  let file = null;
+  if (a.arquivo) {
+    try { file = await require('./mcp-files').receive(a.arquivo); } catch (e) {
+      const code = e.status === 415 ? 'imagem_corrompida' : e.status === 410 ? 'reenvio_necessario' : e.status === 413 ? 'arquivo_grande' : 'download_falhou';
+      db.tx(() => audit(d, { job: pre.job.id, attempt: at.id, event: 'transferencia.falha', detail: `${code}: ${e.message}`, actor }));
+      throw err(e.status && e.status < 500 ? e.status : 424, code, `${e.message}${code === 'download_falhou' || code === 'reenvio_necessario' ? ' Reenvie a mesma imagem (não gere outra).' : ''}`);
+    }
+    if (pre.at.file_sha256 && file.sha256 !== pre.at.file_sha256) throw err(409, 'arquivo_divergente', 'Este arquivo é diferente do que já foi guardado para esta tentativa');
+    storeOriginal(at, file);
+  }
+
+  // 3) Transação: registra geração (se faltar), avaliação e reserva o passo de publicação
+  const claim = db.tx(() => {
+    const job = getJob(d, pre.job.id);
+    at = getAttempt(d, at.id);
+    if (!sameHash(sha(a.token_autorizacao), at.auth_token_hash)) throw err(403, 'token_invalido', 'Credencial inválida (foi reemitida?)');
+    const fileId = file && a.arquivo.file_id ? String(a.arquivo.file_id).slice(0, 200) : at.file_id;
+    const r = recipeRow(d, job.recipe_id);
+    const stop = (state, code, msg, status) => { setAttempt(d, at.id, { state: 'interrupted', error_code: code }); move(d, job, state, { actor, attempt: at.id, detail: msg, set: state === 'retry_wait' ? { next_attempt_at: sql(), last_error: code } : {} }); return { fail: err(status, code, msg) }; };
+    if (!r || r.status !== 'published') return stop('skipped', 'receita_indisponivel', 'A receita foi excluída ou despublicada; nada foi publicado', 410);
+    if (r.cover) return stop('skipped', 'capa_existente', 'A receita já tem capa; a capa existente foi preservada', 409);
+    if (contentHash(job.recipe_id) !== job.content_hash) return stop('retry_wait', 'receita_alterada', 'A receita foi alterada depois da autorização; a imagem pode não corresponder mais. Peça nova autorização.', 409);
+    const recovering = !ACTIVE.includes(job.state);
+    const reserve = { reserved_until: sql(RESERVE_MIN * 60e3), heartbeat_at: sql(), worker_id: actor, reservation_token_hash: at.auth_token_hash, last_error: '' };
+    if (['authorized', 'generating', 'unknown'].includes(at.state) || (at.state === 'interrupted' && pre.v)) {
+      setAttempt(d, at.id, { state: 'generated', generated_at: sql(), file_id: fileId || '', error_code: '' });
+      move(d, job, 'generated', { actor, attempt: at.id, detail: recovering ? 'retomada após reserva expirada' : 'registrada por concluir_fotografia', set: reserve });
+      audit(d, { job: job.id, attempt: at.id, event: 'geracao.gerada', detail: `arquivo ${fileId || '?'}${recovering ? ' (retomada)' : ''}`, actor });
+      at = getAttempt(d, at.id);
+    }
+    if (at.state === 'generated') {
+      const out = applyReview(d, job, at, pre.v, pre.v.can ? 'aprovada' : 'rejeitada', actor);
+      if (!pre.v.can) return { rejected: { ...out, status: 'rejeitada', publicada: false, motivo: pre.v.why, proximo_passo: `${out.proximo_passo} A imagem reprovada não foi publicada.` } };
+      at = getAttempt(d, at.id);
+    } else if (at.state === 'interrupted') { // já aprovada antes de a reserva expirar
+      setAttempt(d, at.id, { state: 'approved', error_code: '' });
+      move(d, job, 'approved', { actor, attempt: at.id, detail: 'retomada da imagem aprovada', set: reserve });
+      at = getAttempt(d, at.id);
+    }
+    if (at.state !== 'approved' || job.state !== 'approved') throw err(409, 'estado_invalido', `Estado inesperado (${at.state}/${job.state})`);
+    move(d, job, 'uploading', { actor, attempt: at.id, set: { reserved_until: sql(RESERVE_MIN * 60e3) } });
+    setAttempt(d, at.id, { state: 'uploading' });
+    return { job, at };
+  }, { immediate: true });
+  if (claim.fail) throw claim.fail;
+  if (claim.rejected) { db.tx(() => idemSet(d, 'concluir', key, claim.rejected)); return claim.rejected; }
+  // 4) Validação técnica, marca-d'água, WebP, publicação e confirmação
+  const res = await publishCore(actor, claim.job, claim.at, { file, key });
+  db.tx(() => idemSet(d, 'concluir', key, res));
+  return res;
+}
+
+/** Diagnóstico: o que está acontecendo e qual a próxima ação. */
+async function diagnose() {
+  recover();
+  const d = db.get();
+  const c = controller(d);
+  const w = windowInfo(d);
+  const now = sql();
+  const active = d.prepare(`SELECT * FROM photo_jobs WHERE state IN (${ACTIVE.map(() => '?').join(',')})`).all(...ACTIVE);
+  const recoverables = [];
+  for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' ORDER BY updated_at DESC LIMIT 20").all()) {
+    const at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(j.id);
+    const r = at && recoverable(d, j, at);
+    if (r?.ok || r?.ocupado) recoverables.push({ trabalho_id: j.id, codigo: j.recipe_code, titulo: j.recipe_title, tentativa_id: at.id, estado_tentativa: at.state, arquivo_id: at.file_id || null, arquivo_no_servidor: hasOriginal(at), retomavel_ate: new Date(Date.parse(iso(at.authorized_at)) + RECOVERY_GRACE_H * 3600e3).toISOString() });
+  }
+  const calls = (() => { try { return d.prepare("SELECT * FROM mcp_call_log WHERE tool IN (" + PHOTO_TOOLS.map(() => '?').join(',') + ') ORDER BY id DESC LIMIT 15').all(...PHOTO_TOOLS); } catch { return []; } })();
+  const lastErr = calls.find((x) => x.status !== 'ok');
+  const lastAudit = d.prepare('SELECT * FROM photo_audit_logs ORDER BY id DESC LIMIT 1').get();
+  const { staging, originals } = dirs();
+  let storage;
+  try {
+    const st = fs.statfsSync(config.uploadsDir);
+    const probe = path.join(staging, `.probe-${process.pid}`);
+    fs.writeFileSync(probe, 'ok'); fs.unlinkSync(probe);
+    storage = { gravavel: true, livre_mb: Math.round((st.bavail * st.bsize) / 1048576), preparados: fs.readdirSync(staging).filter((f) => f.endsWith('.webp')).length, originais: fs.readdirSync(originals).length };
+  } catch (e) { storage = { gravavel: false, erro: String(e.code || e.message).slice(0, 80) }; }
+  let imaging;
+  try {
+    const sharp = require('sharp');
+    const out = await sharp({ create: { width: 30, height: 20, channels: 3, background: '#c96' } }).composite(await require('./imagepipe').watermarkLayers(30, 20)).webp().toBuffer();
+    imaging = { disponivel: out.length > 0, sharp: sharp.versions?.sharp || 'ok', marca_dagua: true, webp: true };
+  } catch (e) { imaging = { disponivel: false, erro: String(e.message).slice(0, 120) }; }
+  let integrity;
+  try { integrity = d.prepare('PRAGMA quick_check(1)').get(); integrity = Object.values(integrity)[0]; } catch (e) { integrity = e.message; }
+  const transfers = (() => { try { return d.prepare("SELECT created_at quando, tool ferramenta, error_code codigo, error_message erro FROM mcp_call_log WHERE error_code IN ('download_falhou', 'reenvio_necessario', 'imagem_corrompida', 'arquivo_necessario', 'arquivo_grande', 'falha_armazenamento', 'arquivo_divergente') ORDER BY id DESC LIMIT 10").all(); } catch { return []; } })();
+  const stuck = active.filter((j) => j.reserved_until < now);
+  let next;
+  if (c.state === 'paused') next = 'Produção pausada: retome com retomar_producao_fotografica quando quiser.';
+  else if (c.state === 'circuit_open') next = `Pausa automática por falhas até ${iso(c.circuit_until)}. Veja o último erro; depois use retomar_producao_fotografica.`;
+  else if (!storage.gravavel) next = 'Armazenamento sem permissão de escrita: corrija o volume de dados antes de continuar.';
+  else if (!imaging.disponivel) next = 'Processamento de imagens indisponível no servidor (sharp): reinstale a imagem Docker.';
+  else if (active.length) next = `Há uma execução ativa (#${active[0].recipe_code}, ${active[0].state}). Chame obter_trabalho_fotografico_pendente e siga a próxima ação.`;
+  else if (recoverables.some((x) => !x.ocupado)) next = `Há imagem que pode ser concluída sem nova geração (#${recoverables[0].codigo}). Chame obter_trabalho_fotografico_pendente e depois concluir_fotografia com a MESMA imagem.`;
+  else if (w.saldo === 0) next = `Limite de 5 autorizações em 6 h atingido; próxima em ${w.proxima_autorizacao_disponivel}.`;
+  else next = 'Tudo pronto: solicitar_proxima_fotografia.';
+  return {
+    status: 'ok',
+    agora_utc: iso(now),
+    estado_controlador: c.state,
+    motivo: c.reason || null,
+    falhas_tecnicas_seguidas: c.consecutive_tech_failures,
+    alerta: c.alert || null,
+    limite: w,
+    trabalhos_ativos: active.map((j) => ({ trabalho_id: j.id, codigo: j.recipe_code, estado: j.state, reserva_expira_em: iso(j.reserved_until), reserva_valida: j.reserved_until >= now, credencial_valida_ate: iso(j.reserved_until) })),
+    trabalhos_interrompidos_retomaveis: recoverables,
+    reservas_vencidas_sem_tratar: stuck.length,
+    ultima_operacao: calls[0] ? { quando: iso(calls[0].created_at), ferramenta: calls[0].tool, resultado: calls[0].status, correlacao_id: calls[0].correlation_id } : (lastAudit ? { quando: iso(lastAudit.created_at), evento: lastAudit.event, detalhe: lastAudit.detail } : null),
+    ultimo_erro: lastErr ? { quando: iso(lastErr.created_at), ferramenta: lastErr.tool, codigo: lastErr.error_code, http: lastErr.http_status, mensagem: lastErr.error_message, correlacao_id: lastErr.correlation_id } : null,
+    chamadas_recentes: calls.map((x) => ({ quando: iso(x.created_at), ferramenta: x.tool, resultado: x.status, codigo: x.error_code || null, ms: x.duration_ms, correlacao_id: x.correlation_id, trabalho_id: x.job_id || null })),
+    armazenamento: storage,
+    processamento_imagens: imaging,
+    banco: { integridade: integrity, transacoes_pendentes_de_publicacao: active.filter((j) => j.state === 'uploading').length },
+    problemas_transferencia: transfers.map((x) => ({ ...x, quando: iso(x.quando) })),
+    proxima_acao_recomendada: next,
+    limitacoes: [
+      'O servidor não acessa arquivos do ChatGPT só pelo file_id: a imagem precisa ser enviada no parâmetro de arquivo.',
+      'O servidor não consegue iniciar nem continuar uma execução do ChatGPT; após gerar a imagem, a conversa precisa chamar concluir_fotografia (na mesma ou em outra mensagem).',
+      'Gerações feitas no ChatGPT fora deste fluxo não são contadas.',
+    ],
+  };
+}
+const PHOTO_TOOLS = ['obter_status_producao_fotografica', 'solicitar_proxima_fotografia', 'registrar_resultado_geracao', 'registrar_avaliacao_fotografica', 'publicar_fotografia_validada', 'concluir_fotografia', 'obter_trabalho_fotografico_pendente', 'recuperar_trabalhos_interrompidos', 'diagnosticar_producao_fotografica', 'pausar_producao_fotografica', 'retomar_producao_fotografica', 'obter_relatorio_producao_fotografica'];
 const setAttemptTx = (id, cols) => db.tx(() => setAttempt(db.get(), id, cols));
 
 /** Conversão própria (para distinguir falha de marca-d'água e de WebP) + verificação do resultado. */
@@ -756,6 +1090,7 @@ function startup() {
 }
 
 module.exports = {
+  pending, complete, diagnose, PHOTO_TOOLS,
   startup, requestNext, recordGeneration, recordReview, publish, recover, setPaused, adminJob, status, report, jobs, attempts, auditLog, originalFile, csv,
   TRANSITIONS, SCORE_MAX, HARD_FAILS, LIMIT, WINDOW_H, MIN_SCORE, _test,
 };

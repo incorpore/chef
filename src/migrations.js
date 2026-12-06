@@ -131,6 +131,43 @@ CREATE TABLE IF NOT EXISTS photo_idempotency (
         DROP TABLE IF EXISTS photo_generation_attempts; DROP TABLE IF EXISTS photo_jobs; DROP TABLE IF EXISTS photo_controller;`);
     },
   },
+  {
+    id: '2026_12_mcp_call_log',
+    description: 'Registro das chamadas MCP (correlação, sem credenciais) e proteção de tentativas expiradas para retomada',
+    up(d) {
+      d.exec(`
+CREATE TABLE IF NOT EXISTS mcp_call_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  correlation_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  user_id INTEGER,
+  status TEXT NOT NULL,                 -- ok · negado · erro
+  http_status INTEGER,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  args_summary TEXT NOT NULL DEFAULT '', -- só ids, códigos e tipos; nunca tokens nem URLs assinadas
+  job_id TEXT NOT NULL DEFAULT '',
+  attempt_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_call_log_tool ON mcp_call_log(tool, id);
+CREATE INDEX IF NOT EXISTS idx_mcp_call_log_corr ON mcp_call_log(correlation_id);
+`);
+      // Tentativas que expiraram nas últimas 24 h: a receita fica reservada para retomada com a imagem já gerada
+      d.exec(`
+UPDATE photo_jobs SET next_attempt_at = (
+  SELECT datetime(a.authorized_at, '+24 hours') FROM photo_generation_attempts a WHERE a.job_id = photo_jobs.id ORDER BY a.authorized_at DESC, a.rowid DESC LIMIT 1)
+WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' AND EXISTS (
+  SELECT 1 FROM photo_generation_attempts a WHERE a.job_id = photo_jobs.id AND a.state IN ('unknown', 'interrupted') AND a.error_code = 'reserva_expirada'
+    AND a.authorized_at > datetime('now', '-24 hours')
+    AND a.id = (SELECT b.id FROM photo_generation_attempts b WHERE b.job_id = photo_jobs.id ORDER BY b.authorized_at DESC, b.rowid DESC LIMIT 1));
+`);
+    },
+    down(d) {
+      d.exec('DROP TABLE IF EXISTS mcp_call_log');
+    },
+  },
 ];
 
 function ensure(d) {
