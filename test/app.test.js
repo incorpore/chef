@@ -275,7 +275,15 @@ test('importador bloqueia endereços internos (SSRF)', async () => {
 test('exportação e importação em lote (backup)', async () => {
   const exp = await req('GET', '/api/v1/export', { auth: 'key' });
   assert.ok(exp.data.count >= 3);
-  const imp = await req('POST', '/api/v1/import/json', { auth: 'key', body: { items: exp.data.items.slice(0, 2) } });
+  // Reimportar no mesmo site: duplicatas exatas são recusadas (com a receita existente indicada)
+  const dupImp = await req('POST', '/api/v1/import/json', { auth: 'key', body: { items: exp.data.items.slice(0, 2) } });
+  assert.equal(dupImp.data.created, 0);
+  assert.equal(dupImp.data.errors.length, 2);
+  assert.match(dupImp.data.errors[0].error, /duplicada/);
+  assert.ok(dupImp.data.errors[0].duplicada_de[0].codigo);
+  // Versões diferentes entram normalmente
+  const changed = exp.data.items.slice(0, 2).map((r, i) => ({ ...r, title: `${r.title} versão ${i ? 'vegana' : 'de festa'}`, ingredients: [...r.ingredients.map((x) => x.raw), i ? 'leite de coco' : 'confeitos coloridos'] }));
+  const imp = await req('POST', '/api/v1/import/json', { auth: 'key', body: { items: changed } });
   assert.equal(imp.status, 201);
   assert.equal(imp.data.created, 2);
   assert.notEqual(imp.data.items[0].code, exp.data.items[0].code, 'códigos repetidos são regenerados');

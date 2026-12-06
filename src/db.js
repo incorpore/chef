@@ -90,6 +90,27 @@ CREATE TABLE IF NOT EXISTS products (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Deduplicação de receitas: backup recuperável de cada receita removida e códigos antigos → receita principal
+CREATE TABLE IF NOT EXISTS recipe_backups (
+  id INTEGER PRIMARY KEY,
+  batch_id TEXT NOT NULL,
+  recipe_id INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  merged_into INTEGER,
+  merged_into_code TEXT DEFAULT '',
+  data TEXT NOT NULL,
+  created_by INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  restored_at TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_backups_batch ON recipe_backups(batch_id);
+CREATE TABLE IF NOT EXISTS recipe_code_aliases (
+  code TEXT PRIMARY KEY COLLATE NOCASE,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE
+);
+
 -- Imagens recebidas por automação (ChatGPT etc.): rastreio, duplicidade (SHA-256 e hash perceptual)
 CREATE TABLE IF NOT EXISTS media_files (
   id INTEGER PRIMARY KEY,

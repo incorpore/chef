@@ -85,7 +85,8 @@ router.get('/receita/:slug', (req, res) => {
   let r = recipes.getBySlug(req.params.slug);
   if (!r) {
     // Endereço antigo (título mudou) ou código → redireciona permanentemente para o endereço atual
-    r = recipes.getByOldSlug(req.params.slug) || recipes.getByCode(req.params.slug);
+    const alias = require('../dedupe').aliasTarget(req.params.slug); // código de receita removida por duplicidade
+    r = recipes.getByOldSlug(req.params.slug) || recipes.getByCode(req.params.slug) || (alias ? recipes.getById(alias) : null);
     if (r && (r.status === 'published' || auth.canEditRecipe(req.user, r))) return res.redirect(301, `/receita/${r.slug}`);
     r = null;
   }
@@ -104,7 +105,8 @@ router.get('/receita/:slug', (req, res) => {
 
 // Link curto por código: /c/K7M2QX
 router.get(['/c/:code', '/r/:code'], (req, res) => {
-  const r = recipes.getByCode(req.params.code);
+  const alias = require('../dedupe').aliasTarget(req.params.code);
+  const r = recipes.getByCode(req.params.code) || (alias ? recipes.getById(alias) : null);
   if (!r || (r.status !== 'published' && !auth.canEditRecipe(req.user, r))) return res.status(404).send(pages.notFound(req.user, `Nenhuma receita com o código #${u.normalizeCode(req.params.code)}`));
   res.redirect(r.status === 'published' ? 301 : 302, `/receita/${r.slug}`); // 301: o Google passa a relevância do link curto para a receita
 });

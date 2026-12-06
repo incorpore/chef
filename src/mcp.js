@@ -123,6 +123,7 @@ const TOOLS = [
 TOOLS.push(...require('./mcp-media').TOOLS);
 TOOLS.push(...require('./mcp-files').TOOLS); // arquivos nativos do ChatGPT (openai/fileParams)
 TOOLS.push(...require('./mcp-audit').TOOLS); // auditoria e limpeza em massa das fotos das receitas
+TOOLS.push(...require('./mcp-dedupe').TOOLS); // receitas duplicadas: auditoria, remoção segura e restauração
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {

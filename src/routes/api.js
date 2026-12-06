@@ -379,10 +379,24 @@ function mapCategory(data, req) {
   return data;
 }
 
+/**
+ * Prevenção de duplicidade: duplicata EXATA de receita existente é recusada (409);
+ * parecidas são aceitas com "avisos_duplicidade" na resposta.
+ */
+function duplicateCheck(input) {
+  let normalized;
+  try { normalized = recipes.normalizeInput({ ...input }); } catch { return { exatas: [], parecidas: [] }; } // a validação normal mostra o erro
+  if (!normalized.title) return { exatas: [], parecidas: [] };
+  return require('../dedupe').check(normalized);
+}
+const duplicateError = (dup) => Object.assign(new Error(`Receita duplicada: já existe #${dup.exatas[0].codigo} "${dup.exatas[0].titulo}" com o mesmo conteúdo. Edite a existente ou mude a receita.`), { status: 409, duplicada_de: dup.exatas });
+
 router.post('/recipes', auth.requireUser, (req, res) => {
+  const dup = duplicateCheck(req.body || {});
+  if (dup.exatas.length) return res.status(409).json({ error: duplicateError(dup).message, duplicada_de: dup.exatas });
   const r = recipes.create(mapCategory({ ...req.body }, req), req.user.id);
   auth.audit(req, 'recipe.create', r.code);
-  res.status(201).json(recipes.toPublic(r, baseUrl(req)));
+  res.status(201).json({ ...recipes.toPublic(r, baseUrl(req)), ...(dup.parecidas.length ? { avisos_duplicidade: dup.parecidas } : {}) });
 });
 
 const updateRecipe = (req, res) => {
@@ -493,6 +507,35 @@ router.post('/recipes/:ref/cooked', rateLimit('cooked', 20, 60e3), (req, res) =>
   res.json({ cooked: r.cooked + 1 });
 });
 
+// ---------------- Duplicidades: auditoria, remoção segura com backup e restauração (admin) ----------------
+const dedupe = () => require('../dedupe');
+router.get('/duplicadas', auth.requireAdmin, rateLimit('dedupe', 30, 60e3), (req, res) => {
+  const preservar = String(req.query.preservar || 'KYM9J5').split(',').filter(Boolean);
+  res.json(dedupe().audit({ preservar, incluirVariacoes: req.query.variacoes !== '0', limiteGrupos: Math.min(500, Number(req.query.limite) || 200) }));
+});
+router.post('/duplicadas/verificar', auth.requireUser, (req, res) => res.json(duplicateCheck(req.body || {})));
+router.post('/duplicadas/remover', auth.requireAdmin, rateLimit('dedupe', 30, 60e3), (req, res) => {
+  const b = req.body || {};
+  const simular = b.simular !== false;
+  if (!simular && b.autorizacao_explicita !== true) return res.status(400).json({ error: 'Para excluir, envie simular: false e autorizacao_explicita: true (depois de revisar a simulação).' });
+  if (!simular && !b.idempotency_key) return res.status(400).json({ error: 'Para excluir, envie uma idempotency_key.' });
+  const { idemGet, idemSet } = require('../mcp-images');
+  const ctx = { user: req.user };
+  if (!simular) { const cached = idemGet(ctx, 'remover_receitas_duplicadas_lote', b.idempotency_key); if (cached) return res.json(cached); }
+  const out = dedupe().remove({
+    simular, somenteExatas: b.somente_duplicidades_exatas !== false, preservar: Array.isArray(b.preservar_codigos) ? b.preservar_codigos : ['KYM9J5'],
+    criarBackup: b.criar_backup !== false, redirecionar: b.criar_redirecionamentos_301 !== false, preservarArquivos: b.preservar_arquivos !== false,
+    mesclar: b.mesclar_interacoes !== false, gruposAprovados: Array.isArray(b.grupos_aprovados) ? b.grupos_aprovados : null, user: req.user,
+    audit: (a, dtl) => auth.audit(req, a, dtl),
+  });
+  if (!simular) idemSet(ctx, 'remover_receitas_duplicadas_lote', b.idempotency_key, out);
+  res.json(out);
+});
+router.post('/duplicadas/restaurar', auth.requireAdmin, (req, res) => {
+  res.json(dedupe().restore({ loteId: req.body?.lote_id || null, codigos: Array.isArray(req.body?.codigos) ? req.body.codigos : null, audit: (a, dtl) => auth.audit(req, a, dtl) }));
+});
+router.get('/duplicadas/backups', auth.requireAdmin, (req, res) => res.json({ items: dedupe().backups(200) }));
+
 // ---------------- Comentários e avaliações ----------------
 router.get('/recipes/:ref/comments', (req, res) => {
   const r = recipes.find(req.params.ref);
@@ -555,6 +598,8 @@ router.post('/import', auth.requireUser, rateLimit('import', 20, 60e3), wrap(asy
   if (!url || typeof url !== 'string' || url.length > 2000) return res.status(400).json({ error: 'Informe a URL' });
   const data = await importer.importFromUrl(url, { downloadImages: downloadImages !== false && downloadImages !== 'false', userId: req.user.id });
   if (!save) return res.json({ preview: data });
+  const dup = duplicateCheck({ ...data, status });
+  if (dup.exatas.length) return res.status(409).json({ error: duplicateError(dup).message, duplicada_de: dup.exatas, preview: data });
   const r = recipes.create(mapCategory({ ...data, status }, req), req.user.id);
   auth.audit(req, 'recipe.import', url);
   res.status(201).json(recipes.toPublic(r, baseUrl(req)));
@@ -574,9 +619,11 @@ router.post('/import/json', auth.requireUser, rateLimit('import-json', 5, 60e3),
       const { url, rating, category, ...rest } = data;
       const payload = { ...rest, category: typeof category === 'object' && category ? category.name : category };
       if (rest.code && recipes.getByCode(rest.code)) delete payload.code;
+      const dup = duplicateCheck(payload);
+      if (dup.exatas.length) throw duplicateError(dup);
       created.push(recipes.toPublic(recipes.create(mapCategory(payload, req), req.user.id), baseUrl(req)));
     } catch (e) {
-      errors.push({ index: i, error: e.status && e.status < 500 ? e.message : 'Item inválido' });
+      errors.push({ index: i, error: e.status && e.status < 500 ? e.message : 'Item inválido', ...(e.duplicada_de ? { duplicada_de: e.duplicada_de } : {}) });
     }
   });
   auth.audit(req, 'recipe.import-json', `${created.length}`);

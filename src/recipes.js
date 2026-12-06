@@ -532,7 +532,7 @@ function vote(recipeId, voter, ipHash, value) {
 module.exports = {
   vote,
   create, update, remove, getById, getBySlug, getByOldSlug, allIds, getByCode, find, LIMITS, search, suggest, related, products, adjacent,
-  incrementViews, incrementCooked, allTags, categories, toPublic, normalizeInput, reindexAll: () => {
+  incrementViews, incrementCooked, allTags, categories, toPublic, normalizeInput, reindex: (id) => indexFts(db.get(), id), reindexAll: () => {
     const d = db.get();
     for (const r of d.prepare('SELECT id FROM recipes').all()) indexFts(d, r.id);
   },
