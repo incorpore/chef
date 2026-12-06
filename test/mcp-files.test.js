@@ -74,7 +74,8 @@ test('T01: tools/list devolve _meta["openai/fileParams"] e o esquema exigido pel
   assert.equal(f.additionalProperties, false);
   assert.equal(t.annotations.readOnlyHint, true);
   // as outras ferramentas não ganham fileParams por engano
-  assert.ok(tools.filter((x) => x._meta?.['openai/fileParams']).every((x) => x.name === 'testar_recebimento_arquivo'));
+  // só as ferramentas de arquivo nativo declaram fileParams (as demais continuam com link/base64)
+  assert.deepEqual(tools.filter((x) => x._meta?.['openai/fileParams']).map((x) => x.name).sort(), ['adicionar_foto_galeria_arquivo', 'definir_capa_arquivo', 'definir_capas_lote', 'definir_foto_passo_arquivo', 'enviar_arquivo_nativo', 'testar_recebimento_arquivo']);
 });
 
 test('T05/T07: baixa a URL temporária válida e informa tipo real, tamanho, dimensões e SHA-256; nada é gravado', async () => {

@@ -90,6 +90,49 @@ CREATE TABLE IF NOT EXISTS products (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Imagens recebidas por automação (ChatGPT etc.): rastreio, duplicidade (SHA-256 e hash perceptual)
+CREATE TABLE IF NOT EXISTS media_files (
+  id INTEGER PRIMARY KEY,
+  url TEXT NOT NULL,
+  sha256_original TEXT NOT NULL,
+  sha256_final TEXT NOT NULL,
+  phash TEXT NOT NULL DEFAULT '',
+  width INTEGER, height INTEGER, size INTEGER,
+  watermarked INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT '',
+  recipe_id INTEGER REFERENCES recipes(id) ON DELETE SET NULL,
+  usage TEXT NOT NULL DEFAULT '',
+  user_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_media_sha ON media_files(sha256_original);
+CREATE INDEX IF NOT EXISTS idx_media_sha_final ON media_files(sha256_final);
+-- Lotes de imagens (reserva de receitas e progresso)
+CREATE TABLE IF NOT EXISTS image_batches (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS image_batch_items (
+  batch_id TEXT NOT NULL REFERENCES image_batches(id) ON DELETE CASCADE,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pendente',
+  url TEXT DEFAULT '',
+  error TEXT DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (batch_id, recipe_id)
+);
+-- Idempotência das ferramentas que gravam (repetir a chamada devolve o mesmo resultado)
+CREATE TABLE IF NOT EXISTS mcp_idempotency (
+  key TEXT PRIMARY KEY,
+  user_id INTEGER,
+  tool TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- OAuth 2.1 para o MCP (clientes registrados, códigos de autorização e tokens; só hashes)
 CREATE TABLE IF NOT EXISTS oauth_clients (
   id TEXT PRIMARY KEY,

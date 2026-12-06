@@ -720,7 +720,32 @@ function photosPage({ user }) {
       <button type="button" class="btn btn-ghost danger" data-ph-remove-all><span>Remover todas as fotos dos bancos (<b data-ph-count="bancos2">0</b>)</span></button>
     </div>
     <div class="stock-progress" data-stock-progress hidden><div class="nl-bar"><span data-stock-bar></span></div><p data-stock-progress-text></p><ul class="stock-log" data-stock-log></ul></div>
-  </section>`, scripts: ['/js/stock.js'] });
+  </section>
+
+  <section class="panel img-std" data-img-std>
+    <h2>Padrão das imagens e marca-d'água</h2>
+    <p class="hint">Vale para as imagens que chegam do ChatGPT (e outras automações): o servidor ajusta o tamanho sem deformar, aplica a marca e converte para WebP. A marca dificulta a reutilização indevida, mas não impede cópias.</p>
+    <div class="img-std-grid">
+      <form class="img-std-form" data-img-std-form>
+        <label class="check"><input type="checkbox" name="imgWatermark"> Aplicar marca-d'água</label>
+        <label class="field"><span>Opacidade: <b data-out="imgWatermarkOpacity"></b>%</span><input type="range" name="imgWatermarkOpacity" min="1" max="100"></label>
+        <label class="field"><span>Tamanho: <b data-out="imgWatermarkScale"></b>% da largura</span><input type="range" name="imgWatermarkScale" min="5" max="100"></label>
+        <label class="field"><span>Posição</span><select name="imgWatermarkPosition"><option value="center">Centro</option><option value="bottom-right">Canto inferior direito</option><option value="bottom-left">Canto inferior esquerdo</option><option value="top-right">Canto superior direito</option><option value="top-left">Canto superior esquerdo</option></select></label>
+        <label class="field"><span>Margem: <b data-out="imgWatermarkMargin"></b>% (cantos)</span><input type="range" name="imgWatermarkMargin" min="0" max="30"></label>
+        <label class="check"><input type="checkbox" name="imgWatermarkDiagonal"> Linhas diagonais discretas</label>
+        <div class="field"><span>Logo da marca</span>
+          <div class="aff-actions"><label class="btn btn-sm">Enviar PNG transparente ou SVG<input type="file" accept="image/png,image/svg+xml,.svg" data-img-logo hidden></label><button type="button" class="link" data-img-logo-reset>usar a marca padrão (chapéu + JF)</button></div>
+          <small data-img-logo-status></small></div>
+        <details><summary>Tamanho e qualidade</summary>
+          <div class="row2"><label class="field"><span>Largura máxima (px)</span><input type="number" name="imgTargetWidth" min="640" max="4096"></label><label class="field"><span>Altura máxima (px)</span><input type="number" name="imgTargetHeight" min="480" max="4096"></label></div>
+          <div class="row2"><label class="field"><span>Qualidade do WebP (%)</span><input type="number" name="imgQuality" min="40" max="100"></label><label class="field"><span>Tamanho máximo recebido (MB)</span><input type="number" name="imgMaxInputMb" min="1" max="50"></label></div>
+          <p class="hint">Padrão: 1536 × 1024 (proporção 3:2), WebP 85%, até 20 MB. As imagens nunca são esticadas nem ampliadas.</p>
+        </details>
+        <div class="aff-actions"><button class="btn btn-primary">Salvar</button></div>
+      </form>
+      <figure class="img-std-preview"><img alt="Prévia da marca-d'água" data-img-preview width="768" height="512"><figcaption class="hint">Prévia sobre uma imagem de exemplo</figcaption></figure>
+    </div>
+  </section>`, scripts: ['/js/stock.js', '/js/imgstd.js'] });
 }
 
 function googlePage({ user }) {

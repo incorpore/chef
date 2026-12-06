@@ -543,3 +543,10 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .oauth-perms { margin: 10px 0 14px; padding-left: 20px; color: var(--ink-2); }
 .oauth-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .oauth-actions .btn { flex: 1 1 140px; }
+
+/* Padrão das imagens e marca-d'água */
+.img-std-grid { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: start; }
+.img-std-form input[type=range] { width: 100%; accent-color: var(--brand); }
+.img-std-preview { margin: 0; }
+.img-std-preview img { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-2); aspect-ratio: 3 / 2; object-fit: cover; }
+@media (max-width: 800px) { .img-std-grid { grid-template-columns: 1fr; } }

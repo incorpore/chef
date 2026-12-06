@@ -128,7 +128,7 @@ test('todas as leituras (GET) respondem sem erro, em JSON, para o administrador 
     for (const [who, c] of [['admin', admin], ['chave', bearer]]) {
       const r = await c.req('get', url);
       if (r.status >= 500) bad.push(`${who} GET ${p}: ${r.status}`);
-      else if (!/json/.test(r.type)) bad.push(`${who} GET ${p}: não respondeu JSON (${r.type})`);
+      else if (!/json/.test(r.type) && !(ops.get.responses[200]?.content?.['application/json']?.schema?.format === 'binary' && /^image\//.test(r.type))) bad.push(`${who} GET ${p}: não respondeu JSON (${r.type})`);
       else if (r.status >= 400 && !(r.data && typeof r.data.error === 'string')) bad.push(`${who} GET ${p}: erro sem mensagem`);
     }
   }

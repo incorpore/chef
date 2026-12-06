@@ -171,6 +171,7 @@ function instructions() {
     + 'Ao criar receitas, deixe como rascunho (status "draft") a menos que a pessoa peça para publicar; escreva em português do Brasil, com ingredientes um por linha (com quantidades) e passos curtos e numeráveis. '
     + 'Fotos e vídeos: informe um link (https://…) ou o arquivo em base64; links externos de imagem são baixados e otimizados pelo site; vídeos do YouTube/Vimeo/TikTok/Instagram ficam como link. '
     + 'Para fotos grátis, use buscar_fotos_gratis e depois usar_foto_gratis com o objeto "foto" escolhido. '
+    + 'Para imagens geradas ou anexadas no ChatGPT, use as ferramentas "_arquivo" (definir_capa_arquivo, adicionar_foto_galeria_arquivo, definir_foto_passo_arquivo, definir_capas_lote) que recebem o arquivo direto; para lotes, comece por preparar_lote_imagens, gere UMA foto fiel por receita (sem montagens, sem texto ou marca na imagem) e envie com o título e a idempotency_key de cada item. '
     + 'Confirme antes de excluir. Erros vêm com mensagem em português explicando o motivo.';
 }
 
@@ -207,7 +208,7 @@ async function handle(msg, req) {
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
       for (const k of tool[4].required || []) if (args[k] === undefined || args[k] === '') return rpcResult(msg.id, { content: [{ type: 'text', text: `Falta o campo obrigatório "${k}".` }], isError: true });
       try {
-        const ctx = { audit: (action, detail) => require('./auth').audit(req, action, detail) };
+        const ctx = { user: req.user, audit: (action, detail) => require('./auth').audit(req, action, detail) };
         const data = await tool[6](args, apiCaller(req), ctx);
         let text = JSON.stringify(data, null, 1);
         if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… (resposta cortada; refine a busca ou use paginação)`;

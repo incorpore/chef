@@ -929,6 +929,21 @@ router.post('/fotos/auto', auth.requireAdmin, stockWrap(async (req, res) => {
 }));
 router.post('/fotos/auto/parar', auth.requireAdmin, (req, res) => { stock.stopAuto(); res.json(stock.status()); });
 
+// ---------------- Imagens automáticas: marca-d'água (prévia e logo) ----------------
+router.get('/imagens/previa-marca', auth.requireAdmin, rateLimit('wm-preview', 60, 60e3), wrap(async (req, res) => {
+  res.set('Cache-Control', 'no-store').type('image/webp').send(await require('../imagepipe').preview());
+}));
+router.put('/imagens/marca-logo', auth.requireAdmin, (req, res) => {
+  require('../imagepipe').saveLogoSvg(req.body?.svg);
+  auth.audit(req, 'imagens.marca.logo', 'svg');
+  res.json({ ok: true, imgWatermarkLogo: 'svg' });
+});
+router.delete('/imagens/marca-logo', auth.requireAdmin, (req, res) => {
+  require('../imagepipe').resetLogo();
+  auth.audit(req, 'imagens.marca.logo', 'padrão');
+  res.json({ ok: true, imgWatermarkLogo: '' });
+});
+
 // ---------------- Google Search Console (relatório no painel) ----------------
 const gsc = require('../gsc');
 const gscWrap = (fn) => wrap(async (req, res) => {

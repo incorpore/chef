@@ -237,6 +237,9 @@ const ROUTES = [
   ['post', '/fotos/auto/parar', 'Fotos dos bancos', 'admin', 'Para o automático', { ok: [200, { type: 'object', additionalProperties: true }] }],
 
   // Google Search Console
+  ['get', '/imagens/previa-marca', 'Fotos dos bancos', 'admin', 'Prévia da marca-d\'água (imagem WebP de exemplo com as configurações atuais)', { ok: [200, { type: 'string', format: 'binary' }] }],
+  ['put', '/imagens/marca-logo', 'Fotos dos bancos', 'admin', 'Envia um logo SVG para a marca-d\'água (é sanitizado: sem scripts, eventos ou links externos)', { body: B(S.obj({ svg: S.str('Conteúdo do SVG (até 200 KB)') }, ['svg'])), ok: [200, 'Ok'], errors: [400] }],
+  ['delete', '/imagens/marca-logo', 'Fotos dos bancos', 'admin', 'Volta para a marca-d\'água padrão (chapéu + JF)', { ok: [200, 'Ok'] }],
   ['get', '/gsc/status', 'Google Search Console', 'admin', 'Chave configurada e propriedade', { ok: [200, { type: 'object', additionalProperties: true }] }],
   ['post', '/gsc/key', 'Google Search Console', 'admin', 'Salva o JSON da conta de serviço do Google', { body: B(S.obj({ key: S.str('Conteúdo do arquivo .json') }, ['key'])), ok: [200, S.obj({ ok: S.bool(), email: S.str() })], errors: [400, 409, 429] }],
   ['delete', '/gsc/key', 'Google Search Console', 'admin', 'Remove a chave do Google', { ok: [200, 'Ok'] }],

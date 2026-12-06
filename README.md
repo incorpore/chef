@@ -220,6 +220,9 @@ src/shopee.js        cliente da Open API da Shopee Afiliados
 src/utensils.js      detecção de utensílios no modo de preparo
 src/mcp.js           servidor MCP (Streamable HTTP) para o Claude e outros assistentes
 src/mcp-media.js     ferramentas MCP de fotos, vídeos, arquivos e gestão
+src/mcp-files.js     arquivos nativos do ChatGPT (openai/fileParams): recebimento e validação
+src/mcp-images.js    capas/galeria/passos com arquivos do ChatGPT, lotes, duplicidade e idempotência
+src/imagepipe.js     padrão das imagens: redimensionar, marca-d'água, WebP, SHA-256 e hash perceptual
 scripts/mcp-stdio.js ponte stdio → HTTP para clientes MCP locais (Claude Desktop)
 src/routes/          api.js (REST), pages.js (site), admin.js (painel)
 src/views/           templates HTML renderizados no servidor
@@ -262,11 +265,22 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
 
 A lista completa com os parâmetros fica em `/api/docs#mcp`.
 
-**ChatGPT (arquivos nativos — em validação):**
+**ChatGPT — imagens geradas direto para as receitas (arquivos nativos):**
 
-- Conectar: ChatGPT → Configurações → Aplicativos/Conectores → *modo desenvolvedor* → criar conector com a URL `https://SEU-SITE/mcp` e autenticação **OAuth** (o login do Chef abre e você clica em *Permitir*).
-- `testar_recebimento_arquivo` recebe uma imagem pelo mecanismo nativo do ChatGPT (`_meta["openai/fileParams"]`, objeto `{download_url, file_id, mime_type?, file_name?}`), baixa na hora pela URL temporária (só https, proteção SSRF, até 20 MB, limite de 50 megapixels, assinatura real do arquivo) e devolve tipo, tamanho, dimensões e SHA-256 — **sem gravar nada** e sem registrar a URL assinada em log.
-- A documentação da OpenAI não garante que imagens **geradas** na conversa possam ser passadas assim; por isso essa ferramenta vem primeiro, para o teste real. As ferramentas que gravam capas/galeria/lotes a partir de arquivos nativos só serão liberadas depois desse teste.
+Validado em teste real: uma imagem **gerada pelo ChatGPT** chegou ao Chef pelo mecanismo nativo (`_meta["openai/fileParams"]`), sem base64.
+
+- Conectar: ChatGPT → Configurações → Aplicativos/Conectores → *modo desenvolvedor* → conector com a URL `https://SEU-SITE/mcp` e autenticação **OAuth** (login do Chef + *Permitir*). Depois de atualizar o Chef, reconecte (ou peça para atualizar as ferramentas) para o ChatGPT ver as novas.
+- Ferramentas com arquivo nativo (recebem `{download_url, file_id, mime_type?, file_name?}`):
+  - `testar_recebimento_arquivo` — diagnóstico, não grava nada.
+  - `enviar_arquivo_nativo` — guarda a imagem e devolve a URL definitiva e o `media_id`.
+  - `definir_capa_arquivo` — capa da receita (não troca capa existente sem `substituir_existente: true`; `titulo` opcional confere a receita).
+  - `adicionar_foto_galeria_arquivo`, `definir_foto_passo_arquivo`.
+  - `definir_capas_lote` — vários arquivos (`arquivos`) + `associacoes` `[{indice_arquivo, codigo, titulo, idempotency_key}]`; qualquer associação errada (índice repetido ou inexistente, título que não confere, receita fora do lote) cancela tudo antes de gravar.
+- Lotes: `buscar_receitas_sem_foto` (categoria, status, quantidade, página, ordem; pula duplicadas e reservadas), `preparar_lote_imagens` (reserva por 24 h e devolve ingredientes, preparo, dicas, restrições, duplicidades e a chave de cada item) e `consultar_lote_imagens` (progresso e retomada).
+- Processamento no servidor: download imediato (https, proteção SSRF, limite durante o download, tempo máximo) → assinatura real → limite de 50 megapixels → SHA-256 → duplicidade (SHA-256 idêntico **recusa** em outra receita; hash perceptual parecido **avisa**) → redimensiona para caber em 1536 × 1024 sem deformar nem ampliar → **marca-d'água** → **WebP 85%** sem metadados → grava em `uploads/` (com as miniaturas responsivas de sempre) → associa pela API REST (mesmas permissões) → relê a receita para confirmar.
+- Idempotência por `idempotency_key` (repetir não duplica), uma receita por vez (trava) e no máximo 2 imagens processadas ao mesmo tempo. A URL temporária nunca é gravada nem vai para log; só a URL definitiva `/uploads/…`.
+- **Marca-d'água** (Painel → Fotos das receitas → *Padrão das imagens e marca-d'água*): ligar/desligar, logo próprio (PNG transparente ou SVG sanitizado; padrão: chapéu de cozinheiro + JF, sem domínio), opacidade (15%), tamanho, posição (centro), margens, diagonais discretas e prévia ao vivo. Também: tamanho máximo (1536 × 1024), qualidade (85) e limite de entrada (20 MB). Imagem que já saiu do Chef marcada não é marcada de novo. A marca dificulta a reutilização indevida, mas não impede cópias.
+- Fluxo sugerido no ChatGPT: *"Prepare um lote de 5 receitas sem foto do Chef, leia cada receita, gere uma fotografia individual para cada uma e cadastre com definir_capa_arquivo, conferindo cada resultado antes da próxima."*
 
 **Testar na mão:**
 

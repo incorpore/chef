@@ -19,6 +19,7 @@ const crypto = require('node:crypto');
 const sec = require('./security');
 
 const MAX_MB = 20;
+const maxMb = () => Number(require('./settings').all().imgMaxInputMb) || MAX_MB;
 const MAX_PIXELS = 50e6; // 50 megapixels
 const IMAGE_MIME = /^image\/(jpeg|png|webp|gif|avif)$/;
 
@@ -54,12 +55,12 @@ async function receive(file) {
   const { fetchLimited } = require('./importer');
   let r;
   try {
-    r = await fetchLimited(url, { accept: 'image/*,*/*;q=0.5', maxBytes: MAX_MB * 1024 * 1024 });
+    r = await fetchLimited(url, { accept: 'image/*,*/*;q=0.5', maxBytes: maxMb() * 1024 * 1024 });
   } catch (e) {
     // Não repassa a URL assinada; explica o motivo provável
     const m = String(e.message || '');
     if (/erro (403|404|410)/.test(m)) throw bad('A URL temporária do arquivo expirou ou não é mais válida. Peça ao ChatGPT para enviar o arquivo de novo.', 410);
-    if (/grande demais/.test(m)) throw bad(`Arquivo maior que ${MAX_MB} MB`, 413);
+    if (/grande demais/.test(m)) throw bad(`Arquivo maior que ${maxMb()} MB`, 413);
     if (/demorou/.test(m)) throw bad('O download do arquivo demorou demais', 504);
     if (/não permitido/i.test(m)) throw bad('Endereço de download não permitido', 400);
     throw bad(`Não foi possível baixar o arquivo (${m.slice(0, 120)})`, 502);
@@ -109,3 +110,5 @@ const TOOLS = [
 ];
 
 module.exports = { TOOLS, receive, OPENAI_FILE, MAX_MB };
+// Ferramentas que gravam imagens (capa, galeria, passo, lotes): usam o mesmo receive() validado acima
+TOOLS.push(...require('./mcp-images').TOOLS);

@@ -43,6 +43,18 @@ const DEFAULTS = {
   siteUrl: '',
   gscProperty: '',
   stockDisabled: '', // bancos de imagens desligados (sem apagar a chave): "pexels,unsplash"
+  // Imagens recebidas do ChatGPT (e outras automações): padrão e marca-d'água aplicados pelo servidor
+  imgTargetWidth: 1536, // largura máxima (preserva a proporção; nunca deforma)
+  imgTargetHeight: 1024, // altura máxima
+  imgQuality: 85, // qualidade do WebP
+  imgMaxInputMb: 20, // tamanho máximo do arquivo recebido
+  imgWatermark: true,
+  imgWatermarkLogo: '', // vazio = marca padrão (chapéu de cozinheiro + JF); ou /uploads/…png / "svg" (logo SVG salvo)
+  imgWatermarkOpacity: 15, // %
+  imgWatermarkScale: 34, // % da largura da imagem
+  imgWatermarkPosition: 'center', // center, bottom-right, bottom-left, top-right, top-left
+  imgWatermarkMargin: 4, // % da largura
+  imgWatermarkDiagonal: false, // linhas diagonais discretas repetidas
   mcpOAuth: true, // MCP: login com OAuth (além das chaves de API)
   seoAuto: true, // toda semana ajusta título/descrição SEO pelas oportunidades do Search Console (nunca os escritos à mão)
   seoAutoLastRun: '', // propriedade do Google Search Console (vazio = detecta pelo endereço do site)
@@ -89,8 +101,12 @@ const PATTERNS = {
   shareNetworks: [/^[a-z,]{0,200}$/, 'Lista de redes inválida'],
   gscProperty: [/^(sc-domain:[a-z0-9.-]{3,200}|https?:\/\/[a-z0-9.-]{3,200}(:\d{1,5})?\/[^\s"'<>]{0,200})?$/i, 'Propriedade do Search Console inválida'],
   stockDisabled: [/^((pexels|pixabay|unsplash)(,(pexels|pixabay|unsplash))*)?$/, 'Lista de bancos de imagens inválida'],
+  imgWatermarkLogo: [/^(|svg|\/uploads\/[\w.-]+\.(png|webp))$/, 'Logo inválido (envie um PNG transparente ou um SVG)'],
+  imgWatermarkPosition: [/^(center|bottom-right|bottom-left|top-right|top-left)$/, 'Posição inválida'],
   siteUrl: [/^(https?:\/\/[a-z0-9.-]+(:\d{1,5})?)?$/i, 'Endereço do site inválido (ex.: https://receitas.meusite.com.br, sem barra no final)'],
 };
+// Faixas dos números (o padrão é 1 a 100)
+const RANGES = { imgTargetWidth: [640, 4096], imgTargetHeight: [480, 4096], imgQuality: [40, 100], imgMaxInputMb: [1, 50], imgWatermarkOpacity: [1, 100], imgWatermarkScale: [5, 100], imgWatermarkMargin: [0, 30] };
 const MAX_LEN = { headHtml: 20000, adsTxt: 20000, aboutText: 20000, privacyText: 1000, description: 320, siteName: 60, tagline: 120, amazonDisclosure: 300, affiliateDisclosure: 300, authorName: 80 };
 
 function invalid(msg) {
@@ -106,7 +122,7 @@ function update(patch) {
     let value = v;
     const def = DEFAULTS[k];
     if (typeof def === 'boolean') value = v === true || v === 'true' || v === 'on' || v === 1 || v === '1';
-    else if (typeof def === 'number') value = Math.min(100, Math.max(1, Math.round(Number(v)) || def));
+    else if (typeof def === 'number') { const [lo, hi] = RANGES[k] || [1, 100]; value = Math.min(hi, Math.max(lo, Math.round(Number(v)) || def)); }
     else if (typeof def === 'object') {
       const cur = all()[k] || def;
       value = { ...def };
