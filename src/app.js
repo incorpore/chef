@@ -99,7 +99,7 @@ function createApp() {
   app.use('/admin', require('./routes/admin'));
   app.use('/', require('./routes/pages'));
 
-  app.use((req, res) => res.status(404).send(pages.notFound(req.user)));
+  app.use((req, res) => require('./linkrescue').rescue(req, res, { tipo: 'pagina' })); // redirecionamento, receita parecida ou 404 útil
   // Erro sem detalhes para o visitante; detalhes completos apenas no log do servidor
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {

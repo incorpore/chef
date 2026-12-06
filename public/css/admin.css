@@ -550,3 +550,7 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .img-std-preview { margin: 0; }
 .img-std-preview img { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-2); aspect-ratio: 3 / 2; object-fit: cover; }
 @media (max-width: 800px) { .img-std-grid { grid-template-columns: 1fr; } }
+/* Links quebrados */
+.redirect-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; align-items: end; }
+.links-table td { overflow-wrap: anywhere; }
+@media (max-width: 700px) { .links-table tr { display: block; } .links-table td { display: block; } .links-table td:first-child { grid-row: auto; } }

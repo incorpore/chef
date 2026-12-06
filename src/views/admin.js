@@ -33,6 +33,7 @@ ${user ? `<aside class="admin-nav">
   ${user.role === 'admin' ? item('/admin/usuarios', 'users', 'Usuários', 'users') : ''}
   ${user.role === 'admin' ? item('/admin/fotos', 'camera', 'Fotos das receitas', 'photos') : ''}
   ${user.role === 'admin' ? item('/admin/google', 'search', 'Google Search', 'google') : ''}
+  ${user.role === 'admin' ? item('/admin/links', 'share', 'Links quebrados', 'links') : ''}
   ${user.role === 'admin' ? item('/admin/auditoria', 'list', 'Auditoria', 'audit') : ''}
   <a href="/admin/perfil" class="nav-profile ${active === 'profile' ? 'active' : ''}">${avatar(user, 'avatar-xs')}<span>Meu perfil</span></a>
   <a href="/" class="nav-site">${icon('home')}<span>Ver o site</span></a>
@@ -825,8 +826,26 @@ function auditPage({ user }) {
     <table class="table table-admin"><thead><tr><th>Quando</th><th>Usuário</th><th>Ação</th><th>Detalhe</th><th>IP (hash)</th></tr></thead><tbody data-audit-rows></tbody></table>` });
 }
 
+function linksPage({ user }) {
+  return simplePage({ user, title: 'Links quebrados', active: 'links', body: `
+    <section class="panel"><p>Quem chega por um link que não existe mais nunca fica sem resposta: receitas excluídas, endereços com erro de digitação e formatos antigos são <b>redirecionados sozinhos</b> (301) para a receita certa quando ela é clara; senão, a pessoa vê receitas parecidas, a busca já preenchida e as categorias. Aqui aparecem os endereços que ainda não têm destino — crie um redirecionamento para eles.</p></section>
+    <section class="panel"><h2>Novo redirecionamento</h2>
+      <form class="redirect-form" data-redirect-form>
+        <label class="field"><span>Endereço antigo</span><input name="de" required placeholder="/receita/nome-antigo" maxlength="300"></label>
+        <label class="field"><span>Levar para</span><input name="para" required placeholder="/receita/bolo-de-cenoura" maxlength="300"></label>
+        <label class="field"><span>Nota (opcional)</span><input name="nota" maxlength="200"></label>
+        <div><button class="btn btn-primary">Salvar redirecionamento</button></div>
+      </form></section>
+    <section class="panel"><h2>Sem destino <button class="btn btn-ghost btn-sm" data-links-clear>Limpar lista</button></h2>
+      <table class="table table-admin links-table"><thead><tr><th>Endereço</th><th>Acessos</th><th>Situação</th><th>Veio de</th><th>Sugestão</th></tr></thead><tbody data-broken-rows></tbody></table></section>
+    <section class="panel"><h2>Redirecionamentos</h2>
+      <table class="table table-admin links-table"><thead><tr><th>De</th><th>Para</th><th>Acessos</th><th>Origem</th><th></th></tr></thead><tbody data-redirect-rows></tbody></table></section>
+    <section class="panel"><h2>Resolvidos sozinhos</h2>
+      <table class="table table-admin links-table"><thead><tr><th>Endereço</th><th>Acessos</th><th>Levado para</th></tr></thead><tbody data-rescued-rows></tbody></table></section>` });
+}
+
 function forbidden({ user }) {
   return simplePage({ user, title: 'Sem permissão', active: '', body: '<section class="panel"><p>Você só pode editar as suas próprias receitas.</p><p><a class="btn" href="/admin/receitas">Voltar</a></p></section>' });
 }
 
-module.exports = { photosPage, googlePage, profilePage, forgotPage, resetPage, newsletterAdminPage, auditPage, forbidden, adminLayout, authPage, dashboard, recipeList, editor, importPage, categoriesPage, commentsPage, productsPage, adsPage, settingsPage, apiPage, usersPage };
+module.exports = { linksPage, photosPage, googlePage, profilePage, forgotPage, resetPage, newsletterAdminPage, auditPage, forbidden, adminLayout, authPage, dashboard, recipeList, editor, importPage, categoriesPage, commentsPage, productsPage, adsPage, settingsPage, apiPage, usersPage };

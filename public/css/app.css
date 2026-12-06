@@ -681,3 +681,4 @@ button.code-chip.copied { background: color-mix(in srgb, var(--ok) 20%, #fff); }
 
 .api-mcp-tools td { vertical-align: top; overflow-wrap: anywhere; }
 .api-mcp-tools small code { font-size: .78rem; }
+.empty-state .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }

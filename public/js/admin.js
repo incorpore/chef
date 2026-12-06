@@ -34,6 +34,36 @@
     });
   }
 
+  // Links quebrados e redirecionamentos
+  const brokenRows = $('[data-broken-rows]');
+  if (brokenRows) {
+    const form = $('[data-redirect-form]');
+    const when = (s) => (s ? new Date(`${s.replace(' ', 'T')}Z`).toLocaleString('pt-BR') : '—');
+    const load = async () => {
+      const [pend, done, reds] = await Promise.all([api('/links-quebrados'), api('/links-quebrados?status=redirecionados&limite=100'), api('/redirecionamentos')]);
+      brokenRows.innerHTML = pend.items.map((l) => `<tr><td><code>${esc(l.path)}</code><br><small>${esc(when(l.last_seen))}</small></td><td>${l.hits}</td><td>${l.outcome === '410' ? 'Receita excluída' : 'Não encontrado'}</td><td><small>${esc(l.last_referer || '—')}</small></td><td>${l.sugestao ? `<button class="btn btn-sm" data-use-suggestion data-de="${esc(l.path)}" data-para="${esc(l.sugestao.para)}">→ ${esc(l.sugestao.titulo)}</button>` : `<button class="btn btn-ghost btn-sm" data-use-suggestion data-de="${esc(l.path)}" data-para="">Escolher destino</button>`}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nenhum link quebrado sem destino 🎉</td></tr>';
+      $('[data-rescued-rows]').innerHTML = done.items.map((l) => `<tr><td><code>${esc(l.path)}</code></td><td>${l.hits}</td><td><a href="${esc(l.resolved_to)}" target="_blank" rel="noopener">${esc(l.resolved_to)}</a></td></tr>`).join('') || '<tr><td colspan="3" class="empty">Nada ainda</td></tr>';
+      $('[data-redirect-rows]').innerHTML = reds.items.map((r) => `<tr><td><code>${esc(r.path)}</code></td><td><a href="${esc(r.target)}" target="_blank" rel="noopener">${esc(r.target)}</a>${r.note ? `<br><small>${esc(r.note)}</small>` : ''}</td><td>${r.hits}</td><td>${r.source === 'auto' ? 'Automático' : 'Manual'}</td><td><button class="btn btn-ghost btn-sm" data-redirect-del="${r.id}">Excluir</button></td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nenhum redirecionamento</td></tr>';
+    };
+    document.addEventListener('click', async (e) => {
+      const use = e.target.closest('[data-use-suggestion]');
+      if (use) { form.de.value = use.dataset.de; form.para.value = use.dataset.para; (use.dataset.para ? form.querySelector('button') : form.para).focus(); form.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+      const del = e.target.closest('[data-redirect-del]');
+      if (del && confirm('Excluir este redirecionamento?')) { await api(`/redirecionamentos/${del.dataset.redirectDel}`, { method: 'DELETE' }); toast('Excluído'); load(); return; }
+      if (e.target.closest('[data-links-clear]') && confirm('Limpar a lista de links sem destino?')) { await api('/links-quebrados', { method: 'DELETE' }); load(); }
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/redirecionamentos', { method: 'POST', body: { de: form.de.value, para: form.para.value, nota: form.nota.value } });
+        toast('Redirecionamento salvo');
+        form.reset();
+        load();
+      } catch (err) { toast(err.message); }
+    });
+    load();
+  }
+
   // Contadores de caracteres e prévia do resultado no Google
   $$('[data-count]').forEach((el) => {
     const small = el.closest('.field')?.querySelector('small');

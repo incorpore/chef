@@ -259,6 +259,7 @@ function update(id, input) {
 
 function remove(id) {
   return db.tx((d) => {
+    require('./linkrescue').tombstone(d, id); // endereço e código antigos continuam levando a algum lugar
     d.prepare('DELETE FROM recipes_fts WHERE rowid = ?').run(id);
     return d.prepare('DELETE FROM recipes WHERE id = ?').run(id).changes > 0;
   });

@@ -196,8 +196,11 @@ function newsletterPage({ user, kind, email = '', token = '' }) {
   return layout({ title: kind === 'left' || kind === 'ask' ? 'Cancelar inscrição' : 'Newsletter', user, noindex: true, body: bodies[kind] || bodies.invalid });
 }
 
-function notFound(user, message = 'Página não encontrada') {
-  return layout({ title: message, user, noindex: true, body: `<div class="wrap narrow empty-state"><h1>😕 ${esc(message)}</h1><p>Tente buscar uma receita ou pelo código.</p><form class="hero-search" action="/busca">${icon('search')}<input type="search" name="q" placeholder="Buscar..." autofocus><button class="btn btn-primary">Buscar</button></form><p><a href="/">Voltar ao início</a></p></div>` });
+function notFound(user, message = 'Página não encontrada', { q = '', gone = false, parecidas = false, suggestions = [], categories = [] } = {}) {
+  const intro = gone ? 'Ela foi retirada do site, mas separamos receitas parecidas para você.' : 'O link pode ter mudado ou estar com algum erro de digitação. Veja se uma destas ajuda:';
+  return layout({ title: message, user, noindex: true, body: `<div class="wrap narrow empty-state"><h1>😕 ${esc(message)}</h1><p>${suggestions.length ? esc(intro) : 'Tente buscar uma receita ou pelo código.'}</p><form class="hero-search" action="/busca">${icon('search')}<input type="search" name="q" value="${esc(q)}" placeholder="Buscar..." aria-label="Buscar receitas"><button class="btn btn-primary">Buscar</button></form></div>
+  ${suggestions.length ? `<section class="wrap"><h2>${parecidas ? 'Receitas parecidas' : 'As mais vistas'}</h2>${c.grid(suggestions)}</section>` : ''}
+  ${categories.length ? `<section class="wrap narrow empty-state"><h2>Ou navegue pelas categorias</h2><p class="chips">${categories.map((x) => `<a class="chip" href="/categoria/${esc(x.slug)}">${esc(x.icon || '')} ${esc(x.name)}</a>`).join(' ')}</p><p><a href="/">Voltar ao início</a></p></section>` : '<p class="wrap narrow empty-state"><a href="/">Voltar ao início</a></p>'}` });
 }
 
 function offline() {

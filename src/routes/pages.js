@@ -64,7 +64,7 @@ router.get('/busca', (req, res) => searchPage(req, res, { title: req.query.q ? `
 router.get('/categorias', (req, res) => res.send(pages.categoriesPage({ categories: recipes.categories(), user: req.user })));
 router.get('/categoria/:slug', (req, res) => {
   const cat = db.get().prepare('SELECT * FROM categories WHERE slug = ?').get(req.params.slug);
-  if (!cat) return res.status(404).send(pages.notFound(req.user, 'Categoria não encontrada'));
+  if (!cat) return require('../linkrescue').rescue(req, res, { tipo: 'categoria', chave: req.params.slug, mensagem: 'Categoria não encontrada' });
   searchPage(req, res, {
     title: `Receitas de ${cat.name.toLowerCase()}`,
     intro: cat.description ? `<p>${u.esc(cat.description)}</p>` : '',
@@ -91,7 +91,7 @@ router.get('/receita/:slug', (req, res) => {
     r = null;
   }
   // Rascunho: só o autor ou um administrador enxerga (não basta estar logado)
-  if (!r || (r.status !== 'published' && !auth.canEditRecipe(req.user, r))) return res.status(404).send(pages.notFound(req.user, 'Receita não encontrada'));
+  if (!r || (r.status !== 'published' && !auth.canEditRecipe(req.user, r))) return require('../linkrescue').rescue(req, res, { tipo: 'receita', chave: req.params.slug });
   // Visualizações: contadas pelo navegador do visitante (POST /api/v1/recipes/:id/view), não aqui
   cache.page(req, res, () => {
     const author = r.author_id ? db.get().prepare('SELECT name, avatar, bio FROM users WHERE id = ?').get(r.author_id) : null;
@@ -107,7 +107,7 @@ router.get('/receita/:slug', (req, res) => {
 router.get(['/c/:code', '/r/:code'], (req, res) => {
   const alias = require('../dedupe').aliasTarget(req.params.code);
   const r = recipes.getByCode(req.params.code) || (alias ? recipes.getById(alias) : null);
-  if (!r || (r.status !== 'published' && !auth.canEditRecipe(req.user, r))) return res.status(404).send(pages.notFound(req.user, `Nenhuma receita com o código #${u.normalizeCode(req.params.code)}`));
+  if (!r || (r.status !== 'published' && !auth.canEditRecipe(req.user, r))) return require('../linkrescue').rescue(req, res, { tipo: 'codigo', chave: u.normalizeCode(req.params.code), mensagem: `Nenhuma receita com o código #${u.normalizeCode(req.params.code)}` });
   res.redirect(r.status === 'published' ? 301 : 302, `/receita/${r.slug}`); // 301: o Google passa a relevância do link curto para a receita
 });
 

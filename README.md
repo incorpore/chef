@@ -115,6 +115,14 @@ Basta colar os IDs; os scripts são inseridos automaticamente:
 ### PWA
 O PWA tem manifest, ícones *maskable*, atalhos e service worker com offline: as receitas visitadas e favoritadas ficam disponíveis sem internet. A interface tem barra de abas no estilo app nativo, tema claro/escuro e convite de instalação.
 
+### Links que não existem mais
+Ninguém que chega por um link antigo fica sem resposta:
+- **Receita excluída:** o endereço, os endereços antigos e o código levam (301) para a receita mais parecida; se não houver, para a categoria dela; se nem isso, a página “saiu do site” (410) mostra receitas parecidas.
+- **Erro de digitação ou formato antigo** (`/receita/bolo-de-cenora`, `/bolo-de-cenoura`, `/2021/05/bolo-de-cenoura`, `/receitas/bolo.html`, `/KYM9J5`): 301 para a receita quando a correspondência é clara; categoria no singular/plural também.
+- **Título ou categoria renomeados:** o endereço antigo continua funcionando (301 automático).
+- **Sem destino seguro:** página 404 útil com a busca já preenchida, receitas parecidas (ou as mais vistas) e as categorias.
+- **Painel → Links quebrados:** lista o que ainda ficou sem destino (acessos e de onde veio, sem parâmetros), com sugestão em um clique para criar o redirecionamento. Também pela API (`/api/v1/links-quebrados`, `/api/v1/redirecionamentos`) e pelo MCP.
+
 ### Painel
 **Seleção em massa** na lista de receitas: marque várias (ou todas as do filtro) e publique, desative (rascunho), mude a categoria, destaque ou exclua de uma vez. **Categorias com ícone** (emoji escolhido num seletor ou automático pelo nome). **Receitas sem foto** usam a capa ilustrada automática ou uma imagem padrão enviada em Configurações.
 
@@ -265,6 +273,7 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
 - **Admin:** `ver_configuracoes`, `alterar_configuracoes`, `oportunidades_google`, `seo_automatico` (ver, simular, aplicar).
 - **Auditoria e limpeza de fotos:** `auditar_midias_receitas` (receitas com capa, galeria e fotos nas etapas, e o total de cada tipo; filtros por status e categoria) e `limpar_fotos_receitas_lote` (desvincula capas, galerias e/ou fotos das etapas em massa, com `preservar_codigos`). A limpeza **simula por padrão**; para aplicar, `simular: false` + `idempotency_key`. Roda numa transação (com ponto de salvamento por receita), registra na auditoria e **nunca** apaga arquivos físicos, receitas, ingredientes, vídeos ou etapas — só esvazia os campos de foto. Autor só mexe nas próprias receitas.
 - **Receitas duplicadas:** `auditar_receitas_duplicadas` compara todas as receitas (título normalizado, ingredientes e quantidades em unidades equivalentes — 1 xícara = 240 ml, 1 kg = 1000 g… —, modo de preparo, tempos, rendimento, similaridade de texto e hash do conteúdo) e agrupa em **exatas**, **altamente prováveis**, **suspeitas** e **variações legítimas**, com a principal recomendada (mais completa, mais vista, com avaliações/comentários, SEO, foto e mais antiga; **KYM9J5 é sempre preservada**), candidatas à remoção, motivos e pontuação. O título sozinho nunca basta. `remover_receitas_duplicadas_lote` **simula por padrão** e só remove exatas (prováveis com `somente_duplicidades_exatas: false`; suspeitas e variações nunca). Para excluir: `simular: false` + `autorizacao_explicita: true` + `idempotency_key` (de preferência com `grupos_aprovados`). Antes de excluir faz backup recuperável (banco + `data/backups/<lote>.json`), roda em transação, transfere comentários, avaliações, votos, visualizações e produtos sem contar duas vezes, cria redirecionamentos 301 (endereço e código antigos), tira do sitemap, registra na auditoria e não apaga arquivos. `restaurar_receitas_removidas` desfaz por lote ou código; `listar_backups_duplicadas` mostra o histórico. Prevenção: o cadastro e a importação **recusam duplicatas exatas** (409) e **avisam** das parecidas (`avisos_duplicidade`); `verificar_duplicidade_receita` checa antes de criar. API: `GET /api/v1/duplicadas`, `POST /api/v1/duplicadas/verificar|remover|restaurar`, `GET /api/v1/duplicadas/backups`.
+- **Links quebrados e redirecionamentos:** `listar_links_quebrados` (endereços sem destino que visitantes acessaram, com acessos, origem e sugestão), `criar_redirecionamento`, `listar_redirecionamentos` e `excluir_redirecionamento` (301, só para destinos do próprio site).
 
 A lista completa com os parâmetros fica em `/api/docs#mcp`.
 

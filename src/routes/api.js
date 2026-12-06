@@ -536,6 +536,30 @@ router.post('/duplicadas/restaurar', auth.requireAdmin, (req, res) => {
 });
 router.get('/duplicadas/backups', auth.requireAdmin, (req, res) => res.json({ items: dedupe().backups(200) }));
 
+// ---------------- Links quebrados e redirecionamentos 301 ----------------
+const rescue = () => require('../linkrescue');
+router.get('/links-quebrados', auth.requireAdmin, (req, res) => {
+  const status = ['pendentes', 'redirecionados', 'todos'].includes(req.query.status) ? req.query.status : 'pendentes';
+  res.json({ items: rescue().brokenLinks({ status, limit: Math.min(1000, Math.max(1, Number(req.query.limite) || 200)) }) });
+});
+router.delete('/links-quebrados', auth.requireAdmin, (req, res) => {
+  const n = rescue().clearBroken(req.query.path ? String(req.query.path) : null);
+  auth.audit(req, 'links.limpar', req.query.path ? String(req.query.path).slice(0, 200) : 'todos os pendentes');
+  res.json({ removidos: n });
+});
+router.get('/redirecionamentos', auth.requireAdmin, (req, res) => res.json({ items: rescue().listRedirects(1000) }));
+router.post('/redirecionamentos', auth.requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const r = rescue().addRedirect({ de: b.de, para: b.para, nota: sec.cleanText(b.nota || '', 200), userId: req.user.id });
+  auth.audit(req, 'redirecionamento.criar', `${r.path} → ${r.target}`);
+  res.status(201).json(r);
+});
+router.delete('/redirecionamentos/:id', auth.requireAdmin, (req, res) => {
+  if (!rescue().removeRedirect(idParam(req.params.id))) return notFound(res, 'Redirecionamento não encontrado');
+  auth.audit(req, 'redirecionamento.excluir', String(req.params.id));
+  res.json({ ok: true });
+});
+
 // ---------------- Comentários e avaliações ----------------
 router.get('/recipes/:ref/comments', (req, res) => {
   const r = recipes.find(req.params.ref);
@@ -738,7 +762,11 @@ router.post('/categories', auth.requireAdmin, (req, res) => {
 router.put('/categories/:id', auth.requireAdmin, (req, res) => {
   const c = db.get().prepare('SELECT * FROM categories WHERE id = ?').get(idParam(req.params.id));
   if (!c) return notFound(res, 'Categoria não encontrada');
-  db.get().prepare('UPDATE categories SET name = ?, slug = ?, icon = ?, description = ?, position = ? WHERE id = ?').run(...categoryPayload({ ...c, ...req.body }), c.id);
+  const payload = categoryPayload({ ...c, ...req.body });
+  db.get().prepare('UPDATE categories SET name = ?, slug = ?, icon = ?, description = ?, position = ? WHERE id = ?').run(...payload, c.id);
+  if (payload[1] !== c.slug) { // endereço antigo da categoria continua funcionando (301)
+    try { require('../linkrescue').addRedirect({ de: `/categoria/${c.slug}`, para: `/categoria/${payload[1]}`, nota: 'Categoria renomeada', origem: 'auto', userId: req.user.id }); } catch { /* não impede a edição */ }
+  }
   recipes.reindexAll();
   res.json(db.get().prepare('SELECT * FROM categories WHERE id = ?').get(c.id));
 });

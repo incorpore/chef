@@ -106,6 +106,35 @@ CREATE TABLE IF NOT EXISTS recipe_backups (
   restored_at TEXT DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_recipe_backups_batch ON recipe_backups(batch_id);
+-- Links que não existem mais: redirecionamentos do administrador, receitas excluídas e registro dos 404
+CREATE TABLE IF NOT EXISTS redirects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  target TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  hits INTEGER NOT NULL DEFAULT 0,
+  last_hit TEXT,
+  created_by INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS gone_links (
+  key TEXT PRIMARY KEY COLLATE NOCASE,
+  recipe_id INTEGER,
+  title TEXT NOT NULL,
+  category_id INTEGER,
+  deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS broken_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  hits INTEGER NOT NULL DEFAULT 1,
+  outcome TEXT NOT NULL DEFAULT '404',
+  resolved_to TEXT,
+  last_referer TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS recipe_code_aliases (
   code TEXT PRIMARY KEY COLLATE NOCASE,
   recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE
