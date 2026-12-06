@@ -125,6 +125,7 @@ TOOLS.push(...require('./mcp-files').TOOLS); // arquivos nativos do ChatGPT (ope
 TOOLS.push(...require('./mcp-audit').TOOLS); // auditoria e limpeza em massa das fotos das receitas
 TOOLS.push(...require('./mcp-dedupe').TOOLS); // receitas duplicadas: auditoria, remoção segura e restauração
 TOOLS.push(...require('./mcp-links').TOOLS); // links quebrados e redirecionamentos 301
+TOOLS.push(...require('./mcp-photoprod').TOOLS); // controlador de produção fotográfica (fila, limite, avaliação, publicação)
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {
@@ -157,7 +158,7 @@ function apiCaller(req) {
     const text = (await res.text()).split(internal).join(base); // links absolutos com o endereço público
     let data;
     try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 300) }; }
-    if (!res.ok) throw new CallError(data?.error || `Erro ${res.status}`, res.status);
+    if (!res.ok) throw Object.assign(new CallError(data?.error || `Erro ${res.status}`, res.status), { data });
     return data;
   };
   call.raw = call; // multipart (FormData) para /uploads

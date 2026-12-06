@@ -172,4 +172,4 @@ function resetLogo() {
   settings.update({ imgWatermarkLogo: '' });
 }
 
-module.exports = { processImage, store, duplicates, preview, phash, hamming, sanitizeSvg, saveLogoSvg, resetLogo, DEFAULT_LOGO, slugNorm: (x) => u.stripAccents(String(x || '')).toLowerCase() };
+module.exports = { watermarkLayers, MAX_PIXELS, processImage, store, duplicates, preview, phash, hamming, sanitizeSvg, saveLogoSvg, resetLogo, DEFAULT_LOGO, slugNorm: (x) => u.stripAccents(String(x || '')).toLowerCase() };

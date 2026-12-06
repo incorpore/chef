@@ -16,6 +16,8 @@ if (!process.env.SESSION_SECRET) console.log(`🔑 Segredo de sessão gerado e g
 if (config.isProd && !config.baseUrl) console.log('ℹ️  BASE_URL não definida: o endereço é detectado pelo navegador. Ao publicar com domínio próprio, defina BASE_URL=https://seusite.com.br');
 
 const app = createApp();
+// Produção de fotos: reconcilia trabalhos que ficaram pela metade (reservas vencidas, publicação interrompida)
+require('./src/photoprod').startup();
 // Retoma envios da newsletter que estavam em andamento quando o servidor parou
 require('./src/notify').kick();
 // Afiliados: atualiza preços/links e busca utensílios automaticamente (a cada 20 min verifica o que venceu)

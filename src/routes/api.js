@@ -536,6 +536,29 @@ router.post('/duplicadas/restaurar', auth.requireAdmin, (req, res) => {
 });
 router.get('/duplicadas/backups', auth.requireAdmin, (req, res) => res.json({ items: dedupe().backups(200) }));
 
+// ---------------- Produção fotográfica (controlador; o servidor é a fonte de verdade) ----------------
+const photo = () => require('../photoprod');
+const pctx = (req) => ({ user: req.user });
+router.get('/producao-fotos/status', auth.requireAdmin, (req, res) => res.json(photo().status()));
+router.post('/producao-fotos/solicitar', auth.requireAdmin, (req, res) => res.json(photo().requestNext(pctx(req), req.body || {})));
+router.post('/producao-fotos/resultado', auth.requireAdmin, (req, res) => res.json(photo().recordGeneration(pctx(req), req.body || {})));
+router.post('/producao-fotos/avaliacao', auth.requireAdmin, (req, res) => res.json(photo().recordReview(pctx(req), req.body || {})));
+router.post('/producao-fotos/publicar', auth.requireAdmin, async (req, res) => res.json(await photo().publish(pctx(req), req.body || {})));
+router.post('/producao-fotos/recuperar', auth.requireAdmin, (req, res) => res.json({ status: 'ok', ...photo().recover({ actor: req.user.email }) }));
+router.post('/producao-fotos/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.pausar', String(req.body?.motivo || '').slice(0, 200)); res.json(photo().setPaused(pctx(req), true, req.body?.motivo)); });
+router.post('/producao-fotos/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.retomar'); res.json(photo().setPaused(pctx(req), false)); });
+router.get('/producao-fotos/relatorio', auth.requireAdmin, (req, res) => res.json(photo().report({ dias: Number(req.query.dias) || 14 })));
+router.get('/producao-fotos/relatorio.csv', auth.requireAdmin, (req, res) => res.type('text/csv; charset=utf-8').set('Content-Disposition', 'attachment; filename="producao-fotos.csv"').send(`\ufeff${photo().csv()}`));
+router.get('/producao-fotos/trabalhos', auth.requireAdmin, (req, res) => res.json({ items: photo().jobs({ estado: String(req.query.estado || '').slice(0, 30), limite: Number(req.query.limite) || 100 }) }));
+router.post('/producao-fotos/trabalhos/:id/acao', auth.requireAdmin, (req, res) => { auth.audit(req, `fotos.${String(req.body?.acao || '').slice(0, 20)}`, String(req.params.id).slice(0, 40)); res.json(photo().adminJob(pctx(req), String(req.params.id), String(req.body?.acao || ''), String(req.body?.nota || '').slice(0, 200))); });
+router.get('/producao-fotos/tentativas', auth.requireAdmin, (req, res) => res.json({ items: photo().attempts({ limite: Number(req.query.limite) || 100 }) }));
+router.get('/producao-fotos/tentativas/:id/original', auth.requireAdmin, (req, res) => {
+  const f = photo().originalFile(String(req.params.id));
+  if (!f) return notFound(res, 'Arquivo original não encontrado (só existe para tentativas que chegaram à publicação)');
+  res.set('Cache-Control', 'private, no-store').sendFile(f);
+});
+router.get('/producao-fotos/auditoria', auth.requireAdmin, (req, res) => res.json({ items: photo().auditLog(Number(req.query.limite) || 200) }));
+
 // ---------------- Links quebrados e redirecionamentos 301 ----------------
 const rescue = () => require('../linkrescue');
 router.get('/links-quebrados', auth.requireAdmin, (req, res) => {
@@ -1173,7 +1196,7 @@ router.use((err, req, res, _next) => {
     console.error(`[api] ${req.method} ${req.originalUrl}`, err);
     message = 'Erro interno';
   }
-  res.status(status).json({ error: message });
+  res.status(status).json({ error: message, ...(status < 500 && err.extra && typeof err.extra === 'object' ? err.extra : {}) });
 });
 
 module.exports = router;

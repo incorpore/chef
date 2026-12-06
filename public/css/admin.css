@@ -554,3 +554,13 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .redirect-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; align-items: end; }
 .links-table td { overflow-wrap: anywhere; }
 @media (max-width: 700px) { .links-table tr { display: block; } .links-table td { display: block; } .links-table td:first-child { grid-row: auto; } }
+/* Produção de fotos */
+.pp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pp-state .bar { height: 10px; border-radius: 99px; background: var(--surface-2); overflow: hidden; margin: 8px 0; }
+.pp-state .bar i { display: block; height: 100%; background: var(--brand); }
+.pp-state .chip-state { display: inline-block; padding: .2em .7em; border-radius: 99px; font-weight: 600; font-size: .85rem; background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.pp-state .chip-state.off { background: color-mix(in srgb, var(--warn) 20%, transparent); color: #9a6a00; }
+.pp-table td { overflow-wrap: anywhere; vertical-align: top; }
+.pp-table img { width: 96px; height: 64px; object-fit: cover; border-radius: 8px; display: block; }
+.pp-errors { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; overflow-wrap: anywhere; }
+@media (max-width: 700px) { .pp-table tr { display: block; } .pp-table td { display: block; } .pp-table td:first-child { grid-row: auto; } }

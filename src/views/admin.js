@@ -33,6 +33,7 @@ ${user ? `<aside class="admin-nav">
   ${user.role === 'admin' ? item('/admin/usuarios', 'users', 'Usuários', 'users') : ''}
   ${user.role === 'admin' ? item('/admin/fotos', 'camera', 'Fotos das receitas', 'photos') : ''}
   ${user.role === 'admin' ? item('/admin/google', 'search', 'Google Search', 'google') : ''}
+  ${user.role === 'admin' ? item('/admin/producao-fotos', 'camera', 'Produção de fotos', 'photoprod') : ''}
   ${user.role === 'admin' ? item('/admin/links', 'share', 'Links quebrados', 'links') : ''}
   ${user.role === 'admin' ? item('/admin/auditoria', 'list', 'Auditoria', 'audit') : ''}
   <a href="/admin/perfil" class="nav-profile ${active === 'profile' ? 'active' : ''}">${avatar(user, 'avatar-xs')}<span>Meu perfil</span></a>
@@ -826,6 +827,22 @@ function auditPage({ user }) {
     <table class="table table-admin"><thead><tr><th>Quando</th><th>Usuário</th><th>Ação</th><th>Detalhe</th><th>IP (hash)</th></tr></thead><tbody data-audit-rows></tbody></table>` });
 }
 
+function photoProdPage({ user }) {
+  return adminLayout({ title: 'Produção de fotos', user, active: 'photoprod', scripts: ['/js/photoprod.js'], body: `
+    <header class="admin-head"><h1>Produção de fotos</h1><div class="pp-actions">
+      <button class="btn btn-ghost" data-pp-pause>Pausar</button> <button class="btn btn-primary" data-pp-resume hidden>Retomar</button>
+      <button class="btn btn-ghost" data-pp-recover>Recuperar interrompidos</button>
+      <a class="btn btn-ghost" href="/api/v1/producao-fotos/relatorio.csv" download>${icon('download')} Exportar CSV</a></div></header>
+    <section class="panel pp-state" data-pp-state><p>Carregando…</p></section>
+    <div class="stats" data-pp-stats></div>
+    <section class="panel"><h2>Como funciona</h2><p>O ChatGPT pede uma receita por vez com <code>solicitar_proxima_fotografia</code> (as mais populares primeiro, sem duplicadas), gera <b>uma</b> imagem, avalia (nota mínima 95/100) e publica com <code>publicar_fotografia_validada</code>. O servidor controla a fila, o limite de <b>5 autorizações a cada 6 horas</b> (janela móvel; toda autorização conta, inclusive as de resultado desconhecido), as reservas, a recuperação e nunca troca uma capa existente. Gerações feitas direto no ChatGPT, fora desse fluxo, não podem ser contadas pelo servidor. A avaliação é um julgamento do agente com visão, não uma garantia matemática de qualidade.</p></section>
+    <section class="panel"><h2>Revisão manual e bloqueados</h2><table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Motivo</th><th></th></tr></thead><tbody data-pp-review></tbody></table></section>
+    <section class="panel"><h2>Tentativas</h2><table class="table table-admin pp-table"><thead><tr><th>Prévia</th><th>Receita</th><th>Resultado</th><th>Nota</th><th>Quando</th></tr></thead><tbody data-pp-attempts></tbody></table></section>
+    <section class="panel"><h2>Fila</h2><form class="admin-filter" data-pp-filter><select name="estado"><option value="">Todos os estados</option>${['pending', 'retry_wait', 'generation_authorized', 'generating', 'generated', 'approved', 'uploading', 'completed', 'manual_review', 'blocked', 'failed', 'skipped'].map((s) => `<option>${s}</option>`).join('')}</select></form>
+      <table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Tentativas</th><th>Atualizado</th><th></th></tr></thead><tbody data-pp-jobs></tbody></table></section>
+    <section class="panel"><h2>Erros e alertas recentes</h2><ul class="pp-errors" data-pp-errors></ul></section>` });
+}
+
 function linksPage({ user }) {
   return simplePage({ user, title: 'Links quebrados', active: 'links', body: `
     <section class="panel"><p>Quem chega por um link que não existe mais nunca fica sem resposta: receitas excluídas, endereços com erro de digitação e formatos antigos são <b>redirecionados sozinhos</b> (301) para a receita certa quando ela é clara; senão, a pessoa vê receitas parecidas, a busca já preenchida e as categorias. Aqui aparecem os endereços que ainda não têm destino — crie um redirecionamento para eles.</p></section>
@@ -848,4 +865,4 @@ function forbidden({ user }) {
   return simplePage({ user, title: 'Sem permissão', active: '', body: '<section class="panel"><p>Você só pode editar as suas próprias receitas.</p><p><a class="btn" href="/admin/receitas">Voltar</a></p></section>' });
 }
 
-module.exports = { linksPage, photosPage, googlePage, profilePage, forgotPage, resetPage, newsletterAdminPage, auditPage, forbidden, adminLayout, authPage, dashboard, recipeList, editor, importPage, categoriesPage, commentsPage, productsPage, adsPage, settingsPage, apiPage, usersPage };
+module.exports = { photoProdPage, linksPage, photosPage, googlePage, profilePage, forgotPage, resetPage, newsletterAdminPage, auditPage, forbidden, adminLayout, authPage, dashboard, recipeList, editor, importPage, categoriesPage, commentsPage, productsPage, adsPage, settingsPage, apiPage, usersPage };

@@ -1,0 +1,171 @@
+'use strict';
+/**
+ * Migrações versionadas e reversíveis.
+ *  - up(d): aplica as que faltam (chamado ao abrir o banco); cada uma numa transação.
+ *  - down(d, id): desfaz UMA migração (node scripts/migrate.js down <id>). Nunca apaga receitas, fotos ou arquivos:
+ *    o "down" só remove as estruturas que a própria migração criou.
+ */
+const MIGRATIONS = [
+  {
+    id: '2026_12_photoprod_v2',
+    description: 'Controlador de produção fotográfica (trabalhos, tentativas, avaliações, auditoria, idempotência)',
+    up(d) {
+      d.exec(`
+CREATE TABLE IF NOT EXISTS photo_controller (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL DEFAULT 'running',           -- running · paused · circuit_open
+  reason TEXT NOT NULL DEFAULT '',
+  changed_by TEXT NOT NULL DEFAULT '',
+  circuit_until TEXT,
+  consecutive_tech_failures INTEGER NOT NULL DEFAULT 0,
+  alert TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+INSERT OR IGNORE INTO photo_controller (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS photo_jobs (
+  id TEXT PRIMARY KEY,
+  recipe_id INTEGER,                                -- sem cascata: o histórico sobrevive à exclusão da receita
+  recipe_code TEXT NOT NULL,
+  recipe_title TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'pending',
+  priority REAL NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  consecutive_rejections INTEGER NOT NULL DEFAULT 0,
+  worker_id TEXT NOT NULL DEFAULT '',
+  reservation_token_hash TEXT,
+  reserved_until TEXT,
+  heartbeat_at TEXT,
+  next_attempt_at TEXT,
+  idempotency_key TEXT,
+  content_hash TEXT NOT NULL DEFAULT '',
+  cover_url TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  completed_at TEXT
+);
+-- Um único trabalho em aberto por receita (evita publicação duplicada)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_photo_jobs_open ON photo_jobs(recipe_id) WHERE state NOT IN ('completed', 'failed', 'skipped');
+CREATE INDEX IF NOT EXISTS idx_photo_jobs_state ON photo_jobs(state, priority);
+CREATE TABLE IF NOT EXISTS photo_generation_attempts (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES photo_jobs(id),
+  recipe_code TEXT NOT NULL,
+  auth_token_hash TEXT NOT NULL UNIQUE,
+  authorized_at TEXT NOT NULL,
+  generated_at TEXT,
+  state TEXT NOT NULL DEFAULT 'authorized',
+  file_id TEXT NOT NULL DEFAULT '',
+  file_sha256 TEXT NOT NULL DEFAULT '',
+  visual_score INTEGER,
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'auto',               -- auto · manual · legado
+  publish_key TEXT NOT NULL DEFAULT '',
+  planned_url TEXT NOT NULL DEFAULT '',
+  media_id INTEGER,
+  cover_url TEXT NOT NULL DEFAULT '',
+  published_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_photo_attempts_window ON photo_generation_attempts(authorized_at);
+CREATE INDEX IF NOT EXISTS idx_photo_attempts_job ON photo_generation_attempts(job_id);
+CREATE TABLE IF NOT EXISTS photo_quality_reviews (
+  attempt_id TEXT PRIMARY KEY REFERENCES photo_generation_attempts(id),
+  fidelity INTEGER NOT NULL, realism INTEGER NOT NULL, textures INTEGER NOT NULL, appetizing INTEGER NOT NULL,
+  lighting INTEGER NOT NULL, composition INTEGER NOT NULL, no_artifacts INTEGER NOT NULL,
+  total INTEGER NOT NULL,
+  fidelity_confirmed INTEGER NOT NULL DEFAULT 0,
+  hard_failures TEXT NOT NULL DEFAULT '[]',
+  result TEXT NOT NULL,                              -- aprovada · rejeitada
+  justification TEXT NOT NULL DEFAULT '',
+  reviewer TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS photo_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT,
+  attempt_id TEXT,
+  event TEXT NOT NULL,
+  from_state TEXT,
+  to_state TEXT,
+  detail TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_photo_audit_job ON photo_audit_logs(job_id);
+CREATE TABLE IF NOT EXISTS photo_idempotency (
+  key TEXT PRIMARY KEY,
+  tool TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);`);
+      // Histórico: capas que já vieram do ChatGPT viram trabalhos concluídos (origem "legado"); contam na janela de 6 h
+      const crypto = require('node:crypto');
+      const hex = () => crypto.randomBytes(8).toString('hex');
+      const legacy = d.prepare(`SELECT m.id, m.url, m.sha256_original, m.created_at, r.id rid, r.code, r.title, r.cover FROM media_files m
+        JOIN recipes r ON r.id = m.recipe_id WHERE m.source = 'chatgpt' AND m.usage = 'capa' ORDER BY m.id`).all();
+      const seen = new Set();
+      for (const m of legacy) {
+        if (seen.has(m.rid) || m.cover !== m.url) continue; // só as que continuam sendo a capa
+        seen.add(m.rid);
+        const job = `pj_${hex()}`;
+        d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, attempts, cover_url, created_at, updated_at, completed_at) VALUES (?, ?, ?, ?, 'completed', 1, ?, ?, ?, ?)")
+          .run(job, m.rid, m.code, m.title, m.url, m.created_at, m.created_at, m.created_at);
+        d.prepare("INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, generated_at, state, file_sha256, origin, media_id, cover_url, published_at) VALUES (?, ?, ?, ?, ?, ?, 'published', ?, 'legado', ?, ?, ?)")
+          .run(`pa_${hex()}`, job, m.code, `legado:${hex()}${hex()}`, m.created_at, m.created_at, m.sha256_original, m.id, m.url, m.created_at);
+        d.prepare("INSERT INTO photo_audit_logs (job_id, event, to_state, detail, actor) VALUES (?, 'migracao.legado', 'completed', ?, 'migração')").run(job, `capa ${m.url}`);
+      }
+      // Lotes antigos ainda pendentes viram trabalhos na fila (receitas ainda sem capa)
+      const pend = d.prepare(`SELECT DISTINCT r.id, r.code, r.title, r.views FROM image_batch_items i JOIN image_batches b ON b.id = i.batch_id
+        JOIN recipes r ON r.id = i.recipe_id WHERE i.status = 'pendente' AND b.expires_at > datetime('now') AND (r.cover IS NULL OR r.cover = '')`).all();
+      for (const r of pend) {
+        if (d.prepare("SELECT 1 FROM photo_jobs WHERE recipe_id = ? AND state NOT IN ('completed', 'failed', 'skipped')").get(r.id)) continue;
+        const job = `pj_${hex()}`;
+        d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, priority) VALUES (?, ?, ?, ?, 'pending', ?)").run(job, r.id, r.code, r.title, r.views || 0);
+        d.prepare("INSERT INTO photo_audit_logs (job_id, event, to_state, detail, actor) VALUES (?, 'migracao.lote', 'pending', 'importado de lote pendente', 'migração')").run(job);
+      }
+    },
+    down(d) {
+      d.exec(`DROP TABLE IF EXISTS photo_idempotency; DROP TABLE IF EXISTS photo_audit_logs; DROP TABLE IF EXISTS photo_quality_reviews;
+        DROP TABLE IF EXISTS photo_generation_attempts; DROP TABLE IF EXISTS photo_jobs; DROP TABLE IF EXISTS photo_controller;`);
+    },
+  },
+];
+
+function ensure(d) {
+  d.exec("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL DEFAULT (datetime('now')))");
+}
+function up(d) {
+  ensure(d);
+  const done = new Set(d.prepare('SELECT id FROM schema_migrations').all().map((r) => r.id));
+  for (const m of MIGRATIONS) {
+    if (done.has(m.id)) continue;
+    d.exec('BEGIN IMMEDIATE');
+    try {
+      m.up(d);
+      d.prepare('INSERT INTO schema_migrations (id, description) VALUES (?, ?)').run(m.id, m.description);
+      d.exec('COMMIT');
+    } catch (e) {
+      d.exec('ROLLBACK');
+      throw e;
+    }
+  }
+}
+function down(d, id) {
+  ensure(d);
+  const m = MIGRATIONS.find((x) => x.id === id);
+  if (!m) throw new Error(`Migração desconhecida: ${id}`);
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    m.down(d);
+    d.prepare('DELETE FROM schema_migrations WHERE id = ?').run(id);
+    d.exec('COMMIT');
+  } catch (e) {
+    d.exec('ROLLBACK');
+    throw e;
+  }
+}
+const status = (d) => { ensure(d); const done = new Map(d.prepare('SELECT id, applied_at FROM schema_migrations').all().map((r) => [r.id, r.applied_at])); return MIGRATIONS.map((m) => ({ id: m.id, description: m.description, applied_at: done.get(m.id) || null })); };
+
+module.exports = { up, down, status, MIGRATIONS };

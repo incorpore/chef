@@ -409,6 +409,7 @@ function open(file = config.dbFile) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
   migrate(db);
+  require('./migrations').up(db); // migrações versionadas e reversíveis (scripts/migrate.js)
   return db;
 }
 
@@ -424,10 +425,11 @@ function close() {
 
 let depth = 0;
 /** Transação; chamadas aninhadas viram SAVEPOINT (uma ação em massa inteira vira "tudo ou nada"). */
-function tx(fn) {
+/** Transação (aninhável com SAVEPOINT). immediate: trava de escrita desde o início (BEGIN IMMEDIATE). */
+function tx(fn, { immediate = false } = {}) {
   const d = get();
   const sp = `sp${depth}`;
-  d.exec(depth ? `SAVEPOINT ${sp}` : 'BEGIN');
+  d.exec(depth ? `SAVEPOINT ${sp}` : immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
   depth++;
   try {
     const r = fn(d);

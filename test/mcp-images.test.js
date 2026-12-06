@@ -85,7 +85,7 @@ test('T01: todas as ferramentas de arquivo declaram openai/fileParams no tools/l
   const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
   const tools = (await res.json()).result.tools;
   const fp = Object.fromEntries(tools.filter((t) => t._meta?.['openai/fileParams']).map((t) => [t.name, t._meta['openai/fileParams']]));
-  assert.deepEqual(fp, { testar_recebimento_arquivo: ['arquivo'], enviar_arquivo_nativo: ['arquivo'], definir_capa_arquivo: ['arquivo'], adicionar_foto_galeria_arquivo: ['arquivo'], definir_foto_passo_arquivo: ['arquivo'], definir_capas_lote: ['arquivos'] });
+  assert.deepEqual(fp, { testar_recebimento_arquivo: ['arquivo'], enviar_arquivo_nativo: ['arquivo'], definir_capa_arquivo: ['arquivo'], adicionar_foto_galeria_arquivo: ['arquivo'], definir_foto_passo_arquivo: ['arquivo'], definir_capas_lote: ['arquivos'], publicar_fotografia_validada: ['arquivo'] });
   const lote = tools.find((t) => t.name === 'definir_capas_lote');
   assert.equal(lote.inputSchema.properties.arquivos.type, 'array');
   assert.equal(lote.inputSchema.properties.arquivos.items.$ref, '#/$defs/OpenAIFile');
