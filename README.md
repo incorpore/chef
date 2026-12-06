@@ -222,6 +222,7 @@ src/mcp.js           servidor MCP (Streamable HTTP) para o Claude e outros assis
 src/mcp-media.js     ferramentas MCP de fotos, vídeos, arquivos e gestão
 src/mcp-files.js     arquivos nativos do ChatGPT (openai/fileParams): recebimento e validação
 src/mcp-images.js    capas/galeria/passos com arquivos do ChatGPT, lotes, duplicidade e idempotência
+src/mcp-audit.js     auditoria e limpeza em massa das fotos das receitas
 src/imagepipe.js     padrão das imagens: redimensionar, marca-d'água, WebP, SHA-256 e hash perceptual
 scripts/mcp-stdio.js ponte stdio → HTTP para clientes MCP locais (Claude Desktop)
 src/routes/          api.js (REST), pages.js (site), admin.js (painel)
@@ -254,7 +255,7 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
   { "mcpServers": { "chef": { "command": "node", "args": ["/caminho/chef-mcp-stdio.js"], "env": { "CHEF_URL": "https://SEU-SITE", "CHEF_API_KEY": "SUA_CHAVE" } } } }
   ```
 
-**Ferramentas (43):**
+**Ferramentas:**
 
 - **Receitas:** `buscar_receitas`, `ver_receita`, `receita_aleatoria`, `receitas_parecidas` (públicas); `criar_receita` (rascunho por padrão), `atualizar_receita` (inclui publicar e vincular produtos), `duplicar_receita`, `excluir_receita`, `receitas_em_massa`, `importar_receita_url`.
 - **Fotos e vídeos:** `ver_midia_da_receita`, `definir_capa` / `remover_capa`, `adicionar_foto_galeria` / `substituir_foto_galeria` / `remover_foto_galeria`, `definir_foto_do_passo` / `remover_foto_do_passo`, `definir_video` / `remover_video`, `enviar_arquivo`, `listar_arquivos`, `excluir_arquivo`. Aceitam link (`https://…`, baixado e otimizado pelo site, ou `/uploads/…`) ou o arquivo em **base64** (até 20 MB); vídeos do YouTube, Vimeo, TikTok e Instagram ficam como link.
@@ -262,6 +263,7 @@ O Chef também é um servidor [MCP](https://modelcontextprotocol.io) (Model Cont
 - **Organização e moderação:** `listar_categorias`, `listar_tags`, `criar_categoria` / `atualizar_categoria` / `excluir_categoria` (admin), `comentarios_para_moderar`, `moderar_comentario`, `excluir_comentario`, `estatisticas`.
 - **Afiliados (admin):** `adicionar_produto_afiliado`, `listar_produtos`, `atualizar_produto`, `atualizar_preco_produto`, `excluir_produto`.
 - **Admin:** `ver_configuracoes`, `alterar_configuracoes`, `oportunidades_google`, `seo_automatico` (ver, simular, aplicar).
+- **Auditoria e limpeza de fotos:** `auditar_midias_receitas` (receitas com capa, galeria e fotos nas etapas, e o total de cada tipo; filtros por status e categoria) e `limpar_fotos_receitas_lote` (desvincula capas, galerias e/ou fotos das etapas em massa, com `preservar_codigos`). A limpeza **simula por padrão**; para aplicar, `simular: false` + `idempotency_key`. Roda numa transação (com ponto de salvamento por receita), registra na auditoria e **nunca** apaga arquivos físicos, receitas, ingredientes, vídeos ou etapas — só esvazia os campos de foto. Autor só mexe nas próprias receitas.
 
 A lista completa com os parâmetros fica em `/api/docs#mcp`.
 

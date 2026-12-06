@@ -381,4 +381,4 @@ const TOOLS = [
     }), FP(['arquivos'])],
 ];
 
-module.exports = { TOOLS, titleMatches, recipeDuplicates, titleKey };
+module.exports = { TOOLS, titleMatches, recipeDuplicates, titleKey, idemGet, idemSet };
