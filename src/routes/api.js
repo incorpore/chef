@@ -46,7 +46,11 @@ router.use((req, res, next) => {
 router.use(auth.sameOrigin);
 
 // Limites globais por IP (leitura e escrita)
-router.use((req, res, next) => (['GET', 'HEAD'].includes(req.method) ? rateLimit('api-read', 600, 60e3) : rateLimit('api-write', 120, 60e3))(req, res, next));
+// (fragmentos de imagem têm limite próprio por usuário — um arquivo de 20 MB são até 160 fragmentos)
+router.use((req, res, next) => {
+  if (/^\/imagens\/transferencias\/[\w-]+\/(fragmentos|conteudo)$/.test(req.path)) return next();
+  return (['GET', 'HEAD'].includes(req.method) ? rateLimit('api-read', 600, 60e3) : rateLimit('api-write', 120, 60e3))(req, res, next);
+});
 
 // Qualquer escrita invalida o cache de páginas
 router.use((req, res, next) => {
@@ -538,7 +542,7 @@ router.get('/duplicadas/backups', auth.requireAdmin, (req, res) => res.json({ it
 
 // ---------------- Produção fotográfica (controlador; o servidor é a fonte de verdade) ----------------
 const photo = () => require('../photoprod');
-const pctx = (req) => ({ user: req.user });
+const pctx = (req) => ({ user: req.user, origin: req.authOrigin, userAgent: req.get('x-chef-mcp-user-agent') || req.get('user-agent') || '' });
 router.get('/producao-fotos/status', auth.requireAdmin, (req, res) => res.json(photo().status()));
 router.post('/producao-fotos/solicitar', auth.requireAdmin, (req, res) => res.json(photo().requestNext(pctx(req), req.body || {})));
 router.post('/producao-fotos/resultado', auth.requireAdmin, (req, res) => res.json(photo().recordGeneration(pctx(req), req.body || {})));
@@ -547,6 +551,20 @@ router.post('/producao-fotos/publicar', auth.requireAdmin, async (req, res) => r
 router.post('/producao-fotos/pendente', auth.requireAdmin, (req, res) => res.json(photo().pending(pctx(req), req.body || {})));
 router.post('/producao-fotos/concluir', auth.requireAdmin, async (req, res) => res.json(await photo().complete(pctx(req), req.body || {})));
 router.get('/producao-fotos/diagnostico', auth.requireAdmin, async (req, res) => res.json(await photo().diagnose()));
+// ---------------- Imagens: recebimento universal (qualquer cliente; não publica nada) ----------------
+const imgx = () => require('../imgxfer');
+router.get('/imagens/capacidades', (req, res) => res.json(imgx().capabilities(baseUrl(req))));
+router.post('/imagens/receber', auth.requireUser, wrap(async (req, res) => res.json(await imgx().receive(pctx(req), req.body || {}))));
+router.post('/imagens/testar', auth.requireUser, wrap(async (req, res) => res.json(await imgx().testReceive(pctx(req), req.body || {}))));
+router.get('/imagens/diagnostico', auth.requireUser, (req, res) => res.json(imgx().diagnose(pctx(req))));
+router.post('/imagens/transferencias', auth.requireUser, (req, res) => res.status(201).json(imgx().start(pctx(req), req.body || {}, { baseUrl: baseUrl(req) })));
+router.get('/imagens/transferencias/:id', auth.requireUser, (req, res) => res.json(imgx().status(pctx(req), { transferencia_id: req.params.id })));
+router.post('/imagens/transferencias/:id/fragmentos', auth.requireUser, (req, res) => res.json(imgx().putChunk(pctx(req), { ...(req.body || {}), transferencia_id: req.params.id })));
+router.post('/imagens/transferencias/:id/finalizar', auth.requireUser, wrap(async (req, res) => res.json(await imgx().finish(pctx(req), { transferencia_id: req.params.id }))));
+router.delete('/imagens/transferencias/:id', auth.requireUser, (req, res) => res.json(imgx().cancel(pctx(req), { transferencia_id: req.params.id })));
+// Upload HTTP complementar: corpo cru + assinatura curta de uso único criada pela sessão autenticada (iniciar_transferencia_imagem)
+router.put('/imagens/transferencias/:id/conteudo', rateLimit('img-put', 30, 60e3), (req, res, next) => { imgx().checkUpload(req.params.id, String(req.query.assinatura || ''), Number(req.get('content-length') || 0)); next(); }, express.raw({ type: () => true, limit: '26mb' }), (req, res) => res.json(imgx().putContent(req.params.id, String(req.query.assinatura || ''), req.body)));
+
 router.post('/producao-fotos/recuperar', auth.requireAdmin, (req, res) => res.json({ status: 'ok', ...photo().recover({ actor: req.user.email }) }));
 router.post('/producao-fotos/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.pausar', String(req.body?.motivo || '').slice(0, 200)); res.json(photo().setPaused(pctx(req), true, req.body?.motivo)); });
 router.post('/producao-fotos/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.retomar'); res.json(photo().setPaused(pctx(req), false)); });

@@ -193,7 +193,7 @@ function rescue(req, res, ctx = {}) {
   }
   const isPage = ctx.tipo === 'pagina';
   if (!gone && (ctx.tipo === 'receita' || (isPage && !ASSET.test(path) && !PROBE.test(path)))) {
-    if (isPage && /^[A-Za-z0-9]{5,8}$/.test(chave) && /\d/.test(chave)) { // /KYM9J5 → receita do código
+    if (isPage && /^[A-Za-z0-9]{5,8}$/.test(chave)) { // /KYM9J5 → receita do código (códigos podem ter só letras; só redireciona se o código existir)
       const r = require('./recipes').getByCode(chave);
       if (r && r.status === 'published') return go(`/receita/${r.slug}`);
     }

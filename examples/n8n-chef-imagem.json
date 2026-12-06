@@ -1,0 +1,46 @@
+{
+  "name": "Chef — enviar imagem por URL (MCP)",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Início",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/mcp",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "Authorization", "value": "=Bearer {{ $env.CHEF_KEY }}" },
+          { "name": "Accept", "value": "application/json, text/event-stream" }
+        ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'receber_imagem_universal', arguments: { fonte: { tipo: 'url', url: $json.url_imagem || 'https://exemplo.com/foto.png' }, idempotency_key: 'n8n-' + $execution.id, cliente: { cliente: 'n8n' } } } }) }}",
+        "options": {}
+      },
+      "name": "Receber imagem (Chef MCP)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": { "string": [ { "value1": "={{ $json.result.structuredContent.status }}", "value2": "ok" } ] }
+      },
+      "name": "Recebida?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [720, 300]
+    }
+  ],
+  "connections": {
+    "Início": { "main": [[{ "node": "Receber imagem (Chef MCP)", "type": "main", "index": 0 }]] },
+    "Receber imagem (Chef MCP)": { "main": [[{ "node": "Recebida?", "type": "main", "index": 0 }]] }
+  },
+  "settings": {},
+  "meta": { "observacao": "Defina CHEF_URL e CHEF_KEY nas variáveis de ambiente do n8n. O resultado traz arquivo_id (img_…) para usar em concluir_fotografia_universal. Para arquivos locais grandes, use o exemplo em Node ou Python (fragmentos)." }
+}

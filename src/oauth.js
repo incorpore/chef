@@ -36,7 +36,7 @@ const resourceMetadataUrl = (req) => `${baseUrl(req)}/.well-known/oauth-protecte
 /** Usuário dono de um token de acesso OAuth válido (ou null). */
 function userForToken(token) {
   const d = db.get();
-  const row = d.prepare('SELECT t.id AS token_id, t.access_expires, u.* FROM oauth_tokens t JOIN users u ON u.id = t.user_id WHERE t.access_hash = ?').get(sha(token));
+  const row = d.prepare('SELECT t.id AS token_id, t.access_expires, (SELECT c.name FROM oauth_clients c WHERE c.id = t.client_id) AS oauth_client_name, u.* FROM oauth_tokens t JOIN users u ON u.id = t.user_id WHERE t.access_hash = ?').get(sha(token));
   if (!row || row.access_expires < nowSec()) return null;
   d.prepare("UPDATE oauth_tokens SET last_used_at = datetime('now') WHERE id = ?").run(row.token_id);
   delete row.access_expires;

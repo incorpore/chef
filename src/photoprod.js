@@ -812,7 +812,8 @@ async function complete(ctx, a = {}) {
     }
     const fid = a.arquivo && typeof a.arquivo === 'object' ? a.arquivo.file_id : null;
     if (fid && at.file_id && String(fid) !== at.file_id) throw err(409, 'arquivo_divergente', `Este não é o arquivo registrado para esta tentativa (${at.file_id})`);
-    if (!a.arquivo && !hasOriginal(at)) throw err(409, 'arquivo_necessario', 'O arquivo desta tentativa não está no servidor: envie a imagem gerada no parâmetro "arquivo" (o servidor não consegue buscar arquivos do ChatGPT só pelo file_id).');
+    if (!a.arquivo && !a.fonte && !a.arquivo_id && !hasOriginal(at)) throw err(409, 'arquivo_necessario', 'O arquivo desta tentativa não está no servidor: envie a imagem gerada ("arquivo" no ChatGPT, ou fonte url/base64, ou o arquivo_id "img_…" de receber_imagem_universal / finalizar_transferencia_imagem). O servidor não consegue buscar arquivos do ChatGPT só pelo file_id.');
+    if (a.arquivo_id !== undefined && !/^img_[0-9a-f]{20}$/.test(String(a.arquivo_id))) throw err(400, 'arquivo_id_invalido', 'arquivo_id deve ser o identificador interno "img_…" (de receber_imagem_universal ou finalizar_transferencia_imagem)');
     const v = at.state === 'approved' || (at.state === 'interrupted' && d.prepare("SELECT 1 FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(at.id)) ? null : validateReview(a);
     return { job, at, v };
   })();
@@ -820,13 +821,17 @@ async function complete(ctx, a = {}) {
   let { at } = pre;
 
   // 2) Recebe e guarda o arquivo ANTES de mudar estado (se cair depois, dá para retomar sem reenviar)
+  // Qualquer modalidade (arquivo OpenAI, fonte url/base64, arquivo_id interno) passa pelo mesmo serviço de recebimento
   let file = null;
-  if (a.arquivo) {
-    try { file = await require('./mcp-files').receive(a.arquivo); } catch (e) {
-      const code = e.status === 415 ? 'imagem_corrompida' : e.status === 410 ? 'reenvio_necessario' : e.status === 413 ? 'arquivo_grande' : 'download_falhou';
+  let got = null;
+  if (a.arquivo || a.fonte || a.arquivo_id) {
+    try { got = await require('./imgxfer').resolveForPhoto(ctx, a); } catch (e) {
+      const code = e.code || 'download_falhou';
       db.tx(() => audit(d, { job: pre.job.id, attempt: at.id, event: 'transferencia.falha', detail: `${code}: ${e.message}`, actor }));
-      throw err(e.status && e.status < 500 ? e.status : 424, code, `${e.message}${code === 'download_falhou' || code === 'reenvio_necessario' ? ' Reenvie a mesma imagem (não gere outra).' : ''}`);
+      const resend = ['download_falhou', 'reenvio_necessario', 'url_expirada', 'download_lento'].includes(code);
+      throw err(e.status && e.status < 500 ? e.status : 424, code, `${e.message}${resend ? ' Reenvie a mesma imagem (não gere outra).' : ''}`, e.extra || {});
     }
+    file = got.file;
     if (pre.at.file_sha256 && file.sha256 !== pre.at.file_sha256) throw err(409, 'arquivo_divergente', 'Este arquivo é diferente do que já foi guardado para esta tentativa');
     storeOriginal(at, file);
   }
@@ -836,7 +841,8 @@ async function complete(ctx, a = {}) {
     const job = getJob(d, pre.job.id);
     at = getAttempt(d, at.id);
     if (!sameHash(sha(a.token_autorizacao), at.auth_token_hash)) throw err(403, 'token_invalido', 'Credencial inválida (foi reemitida?)');
-    const fileId = file && a.arquivo.file_id ? String(a.arquivo.file_id).slice(0, 200) : at.file_id;
+    const fileId = got ? String(got.externalId).slice(0, 200) : at.file_id;
+    if (got) setAttempt(d, at.id, { transfer_source: got.source, client_origin: JSON.stringify(got.origin).slice(0, 400) });
     const r = recipeRow(d, job.recipe_id);
     const stop = (state, code, msg, status) => { setAttempt(d, at.id, { state: 'interrupted', error_code: code }); move(d, job, state, { actor, attempt: at.id, detail: msg, set: state === 'retry_wait' ? { next_attempt_at: sql(), last_error: code } : {} }); return { fail: err(status, code, msg) }; };
     if (!r || r.status !== 'published') return stop('skipped', 'receita_indisponivel', 'A receita foi excluída ou despublicada; nada foi publicado', 410);
@@ -868,6 +874,7 @@ async function complete(ctx, a = {}) {
   if (claim.rejected) { db.tx(() => idemSet(d, 'concluir', key, claim.rejected)); return claim.rejected; }
   // 4) Validação técnica, marca-d'água, WebP, publicação e confirmação
   const res = await publishCore(actor, claim.job, claim.at, { file, key });
+  if (res?.status === 'ok' && got?.ref) require('./imgxfer').markUsed(got.ref, claim.at.id);
   db.tx(() => idemSet(d, 'concluir', key, res));
   return res;
 }

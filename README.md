@@ -141,6 +141,20 @@ O servidor é a **única fonte de verdade** da produção de fotos: fila, reserv
 
 **Migração:** criada automaticamente ao iniciar (tabela `schema_migrations`); capas que já vieram do ChatGPT entram no histórico como “legado” e lotes pendentes viram fila. Para conferir ou desfazer: `node scripts/migrate.js status` / `node scripts/migrate.js down 2026_12_photoprod_v2` (só remove as tabelas do controlador; receitas, fotos e arquivos ficam). A migração `2026_12_mcp_call_log` cria o registro de chamadas e reserva por 24 h as tentativas que expiraram recentemente (para retomada); o `down` dela só remove o registro.
 
+### Envio de imagens por qualquer cliente MCP
+Além do ChatGPT (`openai/fileParams`), qualquer cliente MCP pode mandar imagens:
+- **URL https** (inclusive assinada);
+- **Base64 / Data URI**;
+- **fragmentos** de até 128 KiB por chamadas MCP comuns (retomáveis, com SHA-256);
+- **arquivo já enviado** (`arquivo_id`);
+- **upload HTTP** com URL assinada de 15 min.
+
+Tudo passa pelo mesmo serviço de validação: assinatura binária, JPEG/PNG/WebP, 20 MB, 50 megapixels, proteção SSRF e DNS rebinding, e isolamento por usuário. Receber não publica nem consome autorização. Publicar continua só pelo controlador fotográfico (`concluir_fotografia_universal`), com as mesmas regras e limites.
+
+Ferramentas: `obter_capacidades_transferencia_imagens`, `receber_imagem_universal`, `iniciar_transferencia_imagem`, `enviar_fragmento_imagem`, `consultar_transferencia_imagem`, `finalizar_transferencia_imagem`, `cancelar_transferencia_imagem`, `testar_transferencia_imagem`, `diagnosticar_transferencias_imagens` e `concluir_fotografia_universal`.
+
+Guia completo (códigos de erro, recuperação, segurança, compatibilidade testada): **[docs/MCP-IMAGENS.md](docs/MCP-IMAGENS.md)**. Exemplos em `examples/` (Node.js, Python, n8n).
+
 ### Links que não existem mais
 Ninguém que chega por um link antigo fica sem resposta:
 - **Receita excluída:** o endereço, os endereços antigos e o código levam (301) para a receita mais parecida; se não houver, para a categoria dela; se nem isso, a página “saiu do site” (410) mostra receitas parecidas.
@@ -171,7 +185,7 @@ Acesse `/admin` para criar a conta de administrador. Em produção, o primeiro a
 | Comando | O que faz |
 |---|---|
 | `npm run dev` | Servidor com recarga automática |
-| `npm test` | 214 testes: funcionalidades, **segurança (ataques)** e **SEO** |
+| `npm test` | 231 testes: funcionalidades, **segurança (ataques)** e **SEO** |
 | `npm run stress` | Teste de carga e de limites da API (2.000 receitas, 32 conexões) |
 | `npm run audit:secrets` | Procura senhas/chaves vazadas nos arquivos **e no histórico do Git** |
 | `sh scripts/smoke-test.sh IMAGEM` | Testa a imagem Docker como se fosse o ZimaOS (instalação, login, upload, reinício) |

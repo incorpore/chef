@@ -80,6 +80,8 @@ function createApp() {
   // Corpo das requisições: limites de tamanho (importação em lote aceita mais)
   app.use('/api/v1/import/json', express.json({ limit: '20mb' }));
   app.use('/mcp', express.json({ limit: '30mb' })); // fotos/vídeos em base64 pelo MCP (até 20 MB)
+  // Imagens em Base64 (até 20 MB → ~27 MB de JSON): recebimento universal e conclusão fotográfica
+  app.use(['/api/v1/imagens/receber', '/api/v1/imagens/testar', '/api/v1/producao-fotos/concluir'], express.json({ limit: '30mb' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb', parameterLimit: 100 }));
   // MCP: clientes que não deixam configurar cabeçalho (ex.: conectores do claude.ai) usam /mcp/k/<chave>
@@ -104,7 +106,7 @@ function createApp() {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
     const status = err.status || err.statusCode || 500;
-    if (status >= 500) console.error(`[erro] ${req.method} ${req.originalUrl}`, err);
+    if (status >= 500) console.error(`[erro] ${req.method} ${req.originalUrl.split('?')[0]}`, err); // sem a query (pode ter assinaturas)
     if (req.originalUrl.startsWith('/api/') || req.originalUrl.startsWith('/uploads/')) {
       return res.status(status).json({ error: status === 404 ? 'Não encontrado' : status >= 500 ? 'Erro interno' : 'Requisição inválida' });
     }

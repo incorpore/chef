@@ -108,11 +108,12 @@ function loadUser(req, res, next) {
   const d = db.get();
   if (/^Bearer\s+/i.test(auth)) {
     const token = auth.replace(/^Bearer\s+/i, '').trim();
-    const row = d.prepare('SELECT k.id AS key_id, u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(hashApiKey(token));
+    const row = d.prepare('SELECT k.id AS key_id, k.name AS key_name, u.* FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?').get(hashApiKey(token));
     if (row) {
       d.prepare("UPDATE api_keys SET last_used_at = datetime('now') WHERE id = ?").run(row.key_id);
       req.user = row;
       req.viaApiKey = true;
+      req.authOrigin = { via: 'chave_api', nome: String(row.key_name || '').slice(0, 60) }; // verificado pelo servidor
       return next();
     }
     // Token OAuth (conectores MCP): vale no /mcp e na API, com as permissões de quem autorizou
@@ -125,6 +126,8 @@ function loadUser(req, res, next) {
     req.user = viaOAuth;
     req.viaApiKey = true; // mesmas restrições das chaves (não troca senha/e-mail nem cria chaves)
     req.viaOAuth = true;
+    req.authOrigin = { via: 'oauth', cliente: String(viaOAuth.oauth_client_name || '').slice(0, 80) }; // cliente OAuth registrado
+    delete viaOAuth.oauth_client_name;
   } else {
     const jar = parseCookies(req.headers.cookie);
     const s = readSessionToken(isSecure(req) ? jar[COOKIE_SECURE] || jar[COOKIE_PLAIN] : jar[COOKIE_PLAIN]);

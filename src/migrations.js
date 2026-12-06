@@ -168,6 +168,87 @@ WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' AND EXISTS (
       d.exec('DROP TABLE IF EXISTS mcp_call_log');
     },
   },
+  {
+    id: '2026_12_image_transfer',
+    description: 'Recebimento universal de imagens (arquivos recebidos, transferências fragmentadas, eventos) e origem nas tentativas',
+    up(d) {
+      d.exec(`
+CREATE TABLE IF NOT EXISTS image_files (
+  id TEXT PRIMARY KEY,                       -- img_… (identificador interno; nunca um caminho)
+  user_id INTEGER NOT NULL,                  -- dono: só ele usa o arquivo (isolamento)
+  sha256 TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL,                      -- openai · url · base64 · fragmentos · http
+  origin TEXT NOT NULL DEFAULT '{}',         -- JSON: como autenticou (verificado) + cliente declarado
+  source_host TEXT NOT NULL DEFAULT '',      -- só o domínio (URLs assinadas nunca são gravadas)
+  idempotency_key TEXT,
+  state TEXT NOT NULL DEFAULT 'disponivel',  -- disponivel · usado · expirado
+  used_by TEXT NOT NULL DEFAULT '',          -- tentativa fotográfica que usou o arquivo
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_image_files_idem ON image_files(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_image_files_user ON image_files(user_id, sha256);
+CREATE INDEX IF NOT EXISTS idx_image_files_exp ON image_files(state, expires_at);
+CREATE TABLE IF NOT EXISTS image_transfers (
+  id TEXT PRIMARY KEY,                       -- xfer_…
+  user_id INTEGER NOT NULL,
+  file_name TEXT NOT NULL DEFAULT '',
+  mime TEXT NOT NULL,
+  total_size INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  chunk_size INTEGER NOT NULL,
+  total_chunks INTEGER NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'fragmentos',   -- fragmentos · http
+  upload_token_hash TEXT,                    -- modo http: assinatura de uso único (só o hash)
+  upload_expires_at TEXT,
+  job_id TEXT NOT NULL DEFAULT '',
+  attempt_id TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT '{}',
+  idempotency_key TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'aberta',      -- aberta · finalizada · cancelada · expirada · falhou
+  error_code TEXT NOT NULL DEFAULT '',
+  file_id TEXT NOT NULL DEFAULT '',          -- image_files.id depois de finalizada
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_image_transfers_idem ON image_transfers(user_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_image_transfers_state ON image_transfers(state, expires_at);
+CREATE TABLE IF NOT EXISTS image_transfer_chunks (
+  transfer_id TEXT NOT NULL REFERENCES image_transfers(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  received_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (transfer_id, idx)
+);
+CREATE TABLE IF NOT EXISTS image_transfer_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER,
+  source TEXT NOT NULL DEFAULT '',
+  event TEXT NOT NULL,                       -- recebido · falha · finalizada · cancelada · expirada · teste
+  code TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  ref TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_image_transfer_events ON image_transfer_events(event, id);
+`);
+      const cols = d.prepare('PRAGMA table_info(photo_generation_attempts)').all().map((c) => c.name);
+      if (!cols.includes('transfer_source')) d.exec("ALTER TABLE photo_generation_attempts ADD COLUMN transfer_source TEXT NOT NULL DEFAULT ''");
+      if (!cols.includes('client_origin')) d.exec("ALTER TABLE photo_generation_attempts ADD COLUMN client_origin TEXT NOT NULL DEFAULT ''");
+    },
+    down(d) {
+      // Só as estruturas desta migração; as colunas novas das tentativas ficam (vazias por padrão, inofensivas)
+      d.exec('DROP TABLE IF EXISTS image_transfer_chunks; DROP TABLE IF EXISTS image_transfers; DROP TABLE IF EXISTS image_files; DROP TABLE IF EXISTS image_transfer_events;');
+    },
+  },
 ];
 
 function ensure(d) {

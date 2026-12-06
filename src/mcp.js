@@ -126,6 +126,7 @@ TOOLS.push(...require('./mcp-audit').TOOLS); // auditoria e limpeza em massa das
 TOOLS.push(...require('./mcp-dedupe').TOOLS); // receitas duplicadas: auditoria, remoção segura e restauração
 TOOLS.push(...require('./mcp-links').TOOLS); // links quebrados e redirecionamentos 301
 TOOLS.push(...require('./mcp-photoprod').TOOLS); // controlador de produção fotográfica (fila, limite, avaliação, publicação)
+TOOLS.push(...require('./mcp-transfer').TOOLS); // recebimento universal de imagens (url, base64, fragmentos, upload HTTP)
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {
@@ -152,7 +153,7 @@ function apiCaller(req, correlationId = '') {
     const form = typeof FormData !== 'undefined' && body instanceof FormData;
     const res = await fetch(`${internal}/api/v1${path}`, {
       method,
-      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(correlationId ? { 'x-correlation-id': correlationId } : {}), ...(body && !form ? { 'content-type': 'application/json' } : {}) },
+      headers: { authorization: req.headers.authorization || '', accept: 'application/json', ...(correlationId ? { 'x-correlation-id': correlationId } : {}), ...(req.get('user-agent') ? { 'x-chef-mcp-user-agent': String(req.get('user-agent')).slice(0, 200) } : {}), ...(body && !form ? { 'content-type': 'application/json' } : {}) },
       body: form ? body : body ? JSON.stringify(body) : undefined,
     });
     const text = (await res.text()).split(internal).join(base); // links absolutos com o endereço público
@@ -177,6 +178,7 @@ function instructions() {
     + 'Para fotos grátis, use buscar_fotos_gratis e depois usar_foto_gratis com o objeto "foto" escolhido. '
     + 'Para imagens geradas ou anexadas no ChatGPT, use as ferramentas "_arquivo" (definir_capa_arquivo, adicionar_foto_galeria_arquivo, definir_foto_passo_arquivo, definir_capas_lote) que recebem o arquivo direto; para lotes, comece por preparar_lote_imagens, gere UMA foto fiel por receita (sem montagens, sem texto ou marca na imagem) e envie com o título e a idempotency_key de cada item. '
     + 'Produção de capas (controlador): obter_status_producao_fotografica → solicitar_proxima_fotografia → gere UMA imagem → concluir_fotografia (arquivo + avaliação) na mesma resposta. Se a execução parar depois da geração, na mensagem seguinte chame obter_trabalho_fotografico_pendente e depois concluir_fotografia com a MESMA imagem (não gere outra). Em dúvida, diagnosticar_producao_fotografica. '
+    + 'Envio de imagens por qualquer cliente (sem extensões de fornecedor): obter_capacidades_transferencia_imagens; receber_imagem_universal com fonte url ou base64 (até ~1 MB por chamada) ou, para arquivos maiores, iniciar_transferencia_imagem → enviar_fragmento_imagem (≤ 128 KiB, qualquer ordem) → finalizar_transferencia_imagem. O arquivo_id resultante é usado em concluir_fotografia_universal. Receber não publica nem consome autorização. '
     + 'Confirme antes de excluir. Erros vêm com mensagem em português explicando o motivo.';
 }
 

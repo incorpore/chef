@@ -18,6 +18,8 @@ if (config.isProd && !config.baseUrl) console.log('ℹ️  BASE_URL não definid
 const app = createApp();
 // Produção de fotos: reconcilia trabalhos que ficaram pela metade (reservas vencidas, publicação interrompida)
 require('./src/photoprod').startup();
+// Imagens recebidas: limpa temporários vencidos e mantém transferências abertas retomáveis após reinício
+require('./src/imgxfer').startup();
 // Retoma envios da newsletter que estavam em andamento quando o servidor parou
 require('./src/notify').kick();
 // Afiliados: atualiza preços/links e busca utensílios automaticamente (a cada 20 min verifica o que venceu)
