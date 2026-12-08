@@ -121,7 +121,7 @@ test.before(async () => {
   });
   engine.start();
 });
-test.after(() => { engine.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { engine.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('descoberta MCP real: ferramentas universais com JSON Schema válido, sem exigir extensões', async () => {
   const list = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }).then((r) => r.json());
@@ -232,6 +232,25 @@ test('4. servidor reinicia durante o processamento: lease vence e o worker retom
   await restart();
   await waitState(t.trabalho_id, ['published']);
   assert.equal(db.get().prepare("SELECT COUNT(*) n FROM media_files WHERE recipe_id = (SELECT recipe_id FROM photo_jobs WHERE id = ?)").get(t.trabalho_id).n, 1);
+});
+
+test('4b. kill -9 durante a publicação (sem esperar o lease): reinício devolve a imagem aprovada e publica uma vez, sem nova autorização', async () => {
+  engine.stop();
+  const t = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key('e') });
+  engine._test.crashOn = 'publicar';
+  await engine.tick();
+  engine._test.crashOn = null;
+  // a operação ficou com o lease de OUTRO processo (o que morreu), ainda válido
+  db.get().prepare("UPDATE photo_operations SET lease_owner = 'w_99999_morto' WHERE job_id = ? AND state = 'running'").run(t.trabalho_id);
+  const auths = db.get().prepare('SELECT COUNT(*) n FROM photo_generation_attempts').get().n;
+  prod.startup(); // recuperação de partida do controlador (server.js)
+  assert.equal(job(t.trabalho_id).state, 'approved', 'imagem aprovada não pode virar "reserva expirou"');
+  await restart(); // worker do novo processo
+  await waitState(t.trabalho_id, ['published']);
+  assert.equal(db.get().prepare('SELECT COUNT(*) n FROM photo_generation_attempts').get().n, auths, 'nenhuma autorização nova');
+  assert.equal(db.get().prepare("SELECT COUNT(*) n FROM photo_operations WHERE job_id = ? AND kind = 'publicar' AND state = 'done'").get(t.trabalho_id).n, 1);
+  assert.equal(db.get().prepare("SELECT COUNT(*) n FROM photo_audit_logs WHERE job_id = ? AND detail LIKE 'reserva expirou%'").get(t.trabalho_id).n, 0);
 });
 
 test('5/19. servidor reinicia durante a publicação: conclusão a partir do arquivo preparado, uma única vez', async () => {

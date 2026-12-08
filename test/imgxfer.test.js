@@ -117,7 +117,7 @@ test.before(async () => {
     db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(5000 - i * 100, r.id);
   });
 });
-test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('capacidades: protocolo, modalidades, formatos e limites (REST sem login; MCP)', async () => {
   const pub = await (await fetch(`${base}/api/v1/imagens/capacidades`)).json(); // REST, sem login

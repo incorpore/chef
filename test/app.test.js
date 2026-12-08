@@ -47,7 +47,7 @@ test.before(async () => {
 test.after(() => {
   server.close();
   db.close();
-  fs.rmSync(tmp, { recursive: true, force: true });
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ }
 });
 
 test('configuração inicial cria o administrador e bloqueia uma segunda vez', async () => {

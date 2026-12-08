@@ -64,7 +64,7 @@ test.before(async () => {
   R.c2 = mk({ title: 'Bolo de chocolate fit', ingredients: '2 xícaras de farinha de aveia\n3 colheres de cacau\n2 bananas\n1 xícara de leite de amêndoas', steps: 'Amasse as bananas e misture o resto.\nAsse por 30 minutos em forma pequena.', prep_minutes: 10, cook_minutes: 30, servings: 6 });
   R.u = mk({ title: 'Feijoada', ingredients: '1 kg de feijão preto\n500 g de carnes', steps: 'Cozinhe o feijão.\nJunte as carnes.', servings: 10 });
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('classificação: unidades equivalentes contam como iguais; título igual com conteúdo diferente é variação legítima', () => {
   const s = (r) => dedupe.signature(recipes.getById(r.id));

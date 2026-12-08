@@ -216,6 +216,15 @@ function recover({ actor = 'recuperação automática', startup = false } = {}) 
           out.detalhes.push(`${job.recipe_code}: publicação concluída a partir do arquivo aprovado`);
           continue;
         }
+        // Publicação conduzida pelo worker e interrompida pelo reinício, com a imagem aprovada guardada: volta para "aprovada"
+        // (a reserva não expirou e nada foi perdido); a operação da fila refaz a publicação a partir do original.
+        if (startup && job.state === 'uploading' && at && at.state === 'uploading' && hasLiveOp(d, job.id) && hasOriginal(at)) {
+          out.reservas_expiradas--;
+          setAttempt(d, at.id, { state: 'approved' });
+          move(d, job, 'approved', { actor, attempt: at.id, detail: 'publicação interrompida pelo reinício: o worker refaz a partir do original aprovado' });
+          out.detalhes.push(`${job.recipe_code}: publicação interrompida volta para a fila interna`);
+          continue;
+        }
       }
       if (at && ['authorized', 'generating', 'generated', 'approved', 'uploading'].includes(at.state)) {
         const st = ['authorized', 'generating'].includes(at.state) ? 'unknown' : 'interrupted';

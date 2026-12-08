@@ -573,3 +573,8 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .pe-form .field input, .pe-notas .field input { width: 100%; min-width: 0; box-sizing: border-box; }
 .pe-check { display: flex; gap: 8px; align-items: center; grid-column: 1 / -1; min-width: 0; }
 .pe-check span { overflow-wrap: anywhere; }
+.pe-review-title { grid-column: 1 / -1; margin: 8px 0 0; overflow-wrap: anywhere; }
+.pe-review-img { grid-column: 1 / -1; display: block; max-width: 480px; }
+.pe-review-img img { width: 100%; height: auto; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 10px; display: block; }
+.pe-hard { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 16px; border: 1px solid var(--line, #ddd); border-radius: 10px; padding: 8px 12px; min-width: 0; }
+.pe-hard .pe-check { grid-column: auto; }

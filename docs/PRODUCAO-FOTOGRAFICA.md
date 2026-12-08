@@ -146,6 +146,11 @@ Cadastro em `POST /api/v1/producao-fotos/v2/fornecedores` (ou no painel). Campos
 Painel → Produção de fotos → **Anexar foto manualmente** (ou `POST /producao-fotos/v2/manual`): código da receita, arquivo
 e avaliação. Mesmas validações; não substitui capa existente; não conta no limite de geração.
 
+**Avaliar imagem recebida sem avaliação.** Quando um agente entrega a imagem sem avaliar (por exemplo, pelo fluxo n8n), o trabalho fica em "aguardando avaliação". Na tabela *Trabalhos ativos e pendentes*, o botão **Ver e avaliar** abre a prévia do arquivo guardado e o formulário de notas.
+
+- Quem avalia é você, como **avaliador independente**, e a avaliação fica vinculada ao SHA-256 do arquivo exato.
+- Se a imagem for aprovada, o painel pede a publicação e o worker conclui.
+
 ## 8. Implantação Docker
 
 Nada novo para instalar: o worker inicia junto com o servidor (`node scripts/docker-start.js`). Volumes `data/` e
@@ -187,7 +192,7 @@ fila por grupo e operações por estado, recebimento e transferências interromp
 ## 10. Recuperação
 
 - Reinício durante transferência: fragmentos ficam no disco; `consultar_transferencia_imagem` lista os pendentes.
-- Reinício durante processamento: o lease vence, a operação volta para a fila e o worker refaz a partir do original guardado.
+- Reinício durante processamento ou publicação (inclusive `kill -9`): na partida, as operações `running` do processo anterior voltam para a fila na hora, sem esperar o lease vencer. Um trabalho interrompido no meio da publicação, com a imagem aprovada guardada, volta para "aprovada" e não para "reserva expirou". O worker refaz a publicação a partir do original, sem nova geração e sem consumir autorização.
 - Reinício durante publicação: se a capa já foi gravada, só reconcilia; se o arquivo final foi preparado, conclui a
   partir dele; senão, refaz. Nunca publica duas vezes (índice único de operação viva por tentativa + capa só se vazia).
 - Receita alterada, excluída ou que ganhou capa durante o trabalho: nada é publicado; a capa existente é preservada.
@@ -204,3 +209,14 @@ O endereço continua `https://SEU-SITE/mcp`. Depois de atualizar, peça ao clien
   envia uma imagem local **inteira por chamadas MCP** (fragmentos).
 - `examples/produzir_fotografia.py` — o mesmo em Python (só biblioteca padrão).
 - `examples/n8n-chef-producao-fotografica.json` — fluxo n8n (tarefa → autorização → gerar → entregar → consultar).
+- `scripts/e2e-producao-fotos.mjs` — teste ponta a ponta com o **processo real** `node server.js`. Usa um banco temporário e nunca o catálogo real. Ele cobre:
+  - descoberta e fluxo completo pelo **SDK oficial** `@modelcontextprotocol/sdk` (fragmentos fora de ordem);
+  - publicação depois que o cliente desconecta;
+  - os dois clientes de referência;
+  - as chamadas REST do modelo n8n, incluindo a avaliação posterior por outro avaliador;
+  - `kill -9` durante a publicação e o reinício;
+  - o limite de 5 autorizações em 6 h;
+  - a ausência de publicação duplicada;
+  - a ausência de credenciais nos logs.
+
+  Para rodar: `npm i --no-save @modelcontextprotocol/sdk@1 && node scripts/e2e-producao-fotos.mjs`.

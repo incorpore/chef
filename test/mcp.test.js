@@ -53,7 +53,7 @@ test.before(async () => {
   const recipes = require('../src/recipes');
   recipes.create({ title: 'Bolo de cenoura', ingredients: '3 cenouras\n3 ovos\n2 xícaras de farinha', steps: 'Bata no liquidificador.\nAsse por 40 minutos.', category: undefined, tags: ['bolo'], status: 'published' }, adminId);
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('initialize negocia a versão do protocolo e informa ferramentas', async () => {
   const r = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'teste', version: '1' } }, { key: adminKey });

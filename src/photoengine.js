@@ -836,6 +836,14 @@ function operations({ limite = 50 } = {}) {
 
 function startup() {
   try {
+    // Reinício: este processo acabou de nascer, então nenhuma operação "running" é dele. As de um processo anterior
+    // (que morreu com kill -9, queda de energia, atualização do contêiner) voltam para a fila agora, sem esperar o lease vencer.
+    const d = db.get();
+    const t = sql();
+    const orphans = d.prepare("UPDATE photo_operations SET state = 'queued', lease_owner = '', lease_until = NULL, next_run_at = ?, updated_at = ? WHERE state = 'running' AND lease_owner != ?").run(t, t, worker.id).changes;
+    if (orphans) audit(d, { event: 'worker.retomada', detail: `${orphans} operação(ões) interrompida(s) pelo reinício voltaram para a fila`, actor: 'reinicialização' });
+  } catch (e) { console.error('[fotos v2] operações órfãs ao iniciar:', e.message); }
+  try {
     const r = reconcile(null);
     if (r.operacoes_lease_vencido || r.reservas_expiradas) console.log(`📸 Motor fotográfico: ${r.operacoes_lease_vencido} operação(ões) retomada(s), ${r.reservas_expiradas} reserva(s) tratada(s).`);
   } catch (e) { console.error('[fotos v2] reconciliação ao iniciar:', e.message); }

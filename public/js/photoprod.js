@@ -58,6 +58,7 @@
   // ---------------- motor universal (v2)
   const V2 = '/producao-fotos/v2';
   const UST = { queued: 'Na fila', reserved: 'Reservada', authorized: 'Autorizada', generating: 'Gerando', awaiting_upload: 'Aguardando arquivo', generation_unknown: 'Geração desconhecida', receiving: 'Recebendo', received: 'Recebida', awaiting_review: 'Aguardando avaliação', approved: 'Aprovada', rejected: 'Reprovada', processing: 'Processando', publishing: 'Publicando', published: 'Publicada', retry_wait: 'Nova tentativa', failed: 'Falhou', expired: 'Expirada', cancelled: 'Cancelada', manual_review: 'Revisão manual' };
+  let pendingById = {};
   async function loadEngine() {
     if (!$('[data-pe-stats]')) return;
     try {
@@ -67,7 +68,8 @@
         .map(([b, s2]) => `<div class="stat"><b>${esc(String(b ?? 0))}</b><span>${esc(s2)}</span></div>`).join('');
       const w = diag.componentes.worker;
       $('[data-pe-worker]').innerHTML = `Worker: <b>${w.neste_processo ? 'ativo' : 'parado'}</b> · último sinal há ${w.ultimo_heartbeat_segundos ?? '—'} s · ${w.processadas} operação(ões) processada(s)${w.leases_vencidos ? ` · ⚠️ ${w.leases_vencidos} lease(s) vencido(s)` : ''}${w.ultimo_erro ? ` · último erro: ${esc(w.ultimo_erro)}` : ''}<br><small>${esc(diag.proxima_acao_recomendada || '')}</small>`;
-      $('[data-pe-pending]').innerHTML = pend.itens.map((j) => `<tr><td><b>#${esc(j.codigo_receita)}</b> ${esc(j.titulo)}<br><small>${esc(j.fornecedor || '')}</small></td><td>${esc(UST[j.estado] || j.estado)} <small>(${j.progresso}%)</small></td><td><small>${j.arquivo?.recebido ? `arquivo ${esc(j.arquivo.sha256.slice(0, 10))}…` : 'sem arquivo'}${j.avaliacao ? `<br>${esc(j.avaliacao.resultado)} ${j.avaliacao.nota_total}` : ''}</small></td><td><small>${j.operacao ? `${esc(j.operacao.tipo)}: ${esc(j.operacao.estado)}` : '—'}</small></td><td><small>${esc(j.proxima_acao)}</small></td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nada pendente</td></tr>';
+      $('[data-pe-pending]').innerHTML = pend.itens.map((j) => `<tr><td><b>#${esc(j.codigo_receita)}</b> ${esc(j.titulo)}<br><small>${esc(j.fornecedor || '')}</small></td><td>${esc(UST[j.estado] || j.estado)} <small>(${j.progresso}%)</small></td><td><small>${j.arquivo?.recebido ? `arquivo ${esc(j.arquivo.sha256.slice(0, 10))}…` : 'sem arquivo'}${j.avaliacao ? `<br>${esc(j.avaliacao.resultado)} ${j.avaliacao.nota_total}` : ''}</small></td><td><small>${j.operacao ? `${esc(j.operacao.tipo)}: ${esc(j.operacao.estado)}` : '—'}</small></td><td><small>${esc(j.proxima_acao)}</small>${j.estado === 'awaiting_review' && j.arquivo?.recebido ? `<br><button class="btn btn-ghost btn-sm" data-pe-review-open="${esc(j.trabalho_id)}">Ver e avaliar</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nada pendente</td></tr>';
+      pendingById = Object.fromEntries(pend.itens.map((j) => [j.trabalho_id, j]));
       $('[data-pe-ops]').innerHTML = ops.items.map((o) => `<tr><td><small>${esc(o.id)}</small><br>${esc(o.kind)}</td><td>#${esc(o.recipe_code || '')} ${esc(o.recipe_title || '')}</td><td>${esc(o.state)}</td><td>${o.runs}</td><td><small>${esc(o.error_code || '')} ${esc(o.error_message || '')}</small></td><td><small>${esc(when(o.created_at))}</small></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Nenhuma operação ainda</td></tr>';
       $('[data-pe-providers]').innerHTML = provs.itens.map((p) => `<tr><td><b>${esc(p.id)}</b><br><small>${esc(p.nome)}</small></td><td>${esc(p.tipo)} / ${esc(p.modo)}${p.integracao_direta ? ' <small>(integração direta)</small>' : ''}</td><td>${p.ativo ? 'ativo' : 'desativado'}${p.pago ? `<br><small>pago — ${p.pago_autorizado_por ? 'autorizado' : 'NÃO autorizado'}</small>` : ''}</td><td><small>${p.limite_janela ? `${p.limite_janela} em ${p.janela_horas} h` : 'só o global'}${p.custo_centavos ? ` · ${p.custo_centavos}¢/geração` : ''}</small></td><td><small>${p.credencial_env ? `${esc(p.credencial_env)}: ${p.credencial_configurada ? 'definida' : 'NÃO definida'}` : '—'}</small></td></tr>`).join('');
       const form = $('[data-pe-settings]');
@@ -80,6 +82,15 @@
   document.addEventListener('submit', async (e) => {
     const f = e.target;
     try {
+      if (f.matches('[data-pe-review]')) { // avaliação independente de uma imagem já recebida (vinculada ao SHA-256 do arquivo)
+        e.preventDefault();
+        const notas = Object.fromEntries(['fidelidade', 'realismo', 'texturas', 'aparencia_apetitosa', 'iluminacao', 'composicao', 'ausencia_artefatos'].map((k) => [k, Number(f[`n_${k}`].value)]));
+        const rejeicoes = Object.fromEntries([...f.querySelectorAll('input[name^="h_"]')].filter((i) => i.checked).map((i) => [i.name.slice(2), true]));
+        const ids = { trabalho_id: f.trabalho_id.value, tentativa_id: f.tentativa_id.value };
+        const r = await api(`${V2}/avaliacao`, { method: 'POST', body: { ...ids, arquivo_sha256: f.arquivo_sha256.value, notas, nota_total: Object.values(notas).reduce((a, n) => a + n, 0), fidelidade_confirmada: f.fidelidade_confirmada.checked, rejeicoes_obrigatorias: rejeicoes, justificativa: f.justificativa.value, idempotency_key: `painel-aval-${ids.tentativa_id}` } });
+        if (r.estado === 'approved') { await api(`${V2}/publicar`, { method: 'POST', body: { ...ids, idempotency_key: `painel-pub-${ids.tentativa_id}` } }); toast('Aprovada: o worker vai publicar'); } else toast(`Avaliação registrada: ${UST[r.estado] || r.estado}`);
+        f.hidden = true; f.reset(); return loadEngine();
+      }
       if (f.matches('[data-pe-settings]')) {
         e.preventDefault();
         const body = Object.fromEntries([...new FormData(f)].map(([k, v]) => [k, Number(v)]));
@@ -102,6 +113,20 @@
         f.reset(); return loadEngine();
       }
     } catch (err) { toast(err.message); }
+  });
+  document.addEventListener('click', (e) => {
+    const f = $('[data-pe-review]');
+    if (e.target.closest('[data-pe-review-cancel]')) { f.hidden = true; return; }
+    const b = e.target.closest('[data-pe-review-open]');
+    if (!b) return;
+    const j = pendingById[b.dataset.peReviewOpen];
+    if (!j) return;
+    f.reset(); f.hidden = false;
+    f.trabalho_id.value = j.trabalho_id; f.tentativa_id.value = j.tentativa_id; f.arquivo_sha256.value = j.arquivo.sha256;
+    $('[data-pe-review-title]').textContent = `Avaliar #${j.codigo_receita} — ${j.titulo}`;
+    const src = `/api/v1/producao-fotos/tentativas/${encodeURIComponent(j.tentativa_id)}/original`;
+    $('[data-pe-review-img]').src = src; $('[data-pe-review-link]').href = src;
+    f.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   document.addEventListener('click', async (e) => {
     if (!e.target.closest('[data-pe-reconcile]')) return;

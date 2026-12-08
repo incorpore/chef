@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12 — Motor 2.0: correções e acréscimos
+
+- **Correção (reinício durante a publicação):** depois de um `kill -9` ou de uma atualização do contêiner no meio de uma publicação, a recuperação marcava a imagem aprovada como "reserva expirou" (`retry_wait`). A operação ficava presa ao lease do processo morto. Agora:
+  - as operações `running` do processo anterior voltam para a fila na partida;
+  - o trabalho volta para "aprovada";
+  - a publicação acontece uma única vez, sem nova geração.
+  - Teste de regressão: `4b` em `test/photoengine.test.js`.
+- **Painel:** botão "Ver e avaliar" para imagens recebidas sem avaliação. Mostra a prévia do arquivo guardado; a avaliação é independente e vinculada ao SHA-256, e a publicação é pedida em seguida.
+- **E2E real** (`scripts/e2e-producao-fotos.mjs`): servidor real, SDK oficial MCP, clientes Node e Python, REST, `kill -9` e reinício.
+- **Testes:** a limpeza do diretório temporário não falha mais quando o cache de imagens ainda está gravando (`ENOTEMPTY` intermitente no CI).
+
 ## 2026-12 — Universal Image Production Engine 2.0
 
 ### Novo

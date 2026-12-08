@@ -54,7 +54,7 @@ test.before(async () => {
   auth.createUser({ email: 'out@exemplo.com', name: 'Out', password: PASS, role: 'author' });
   for (const [c, e] of [[admin, 'adm'], [author, 'aut'], [other, 'out']]) await c.req('POST', '/api/v1/auth/login', { body: { email: `${e}@exemplo.com`, password: PASS } });
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('categoria sem ícone ganha emoji pelo nome (criação e importação)', async () => {
   let c = (await admin.req('POST', '/api/v1/categories', { body: { name: 'Lanches e salgados' } })).data;
