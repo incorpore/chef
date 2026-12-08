@@ -109,7 +109,7 @@ test.before(async () => {
     db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(9000 - i * 100, r.id);
   });
 });
-test.after(() => { W.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { W.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 // ---------------------------------------------------------------- descoberta
 test('descoberta MCP real: ferramentas universais presentes, só JSON Schema padrão; só entregar_fotografia aceita o arquivo nativo (opcional)', async () => {

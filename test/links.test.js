@@ -53,7 +53,7 @@ test.before(async () => {
   R.unica = mk('Moqueca capixaba', { category_id: salgados });
   db.get().prepare('UPDATE recipes SET views = 100 WHERE id = ?').run(R.coxinha.id);
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('similaridade tolera plural, acento e erro de digitação', () => {
   const s = (a, b) => rescue.similarity(...[a, b].map((x) => require('../src/dedupe').titleKey(x.replace(/-/g, ' ')).split(' ')));

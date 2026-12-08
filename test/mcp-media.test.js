@@ -57,7 +57,7 @@ test.before(async () => {
   adminKey = auth.createApiKey(auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: PASS, role: 'admin' }), 'c').key;
   authorKey = auth.createApiKey(auth.createUser({ email: 'aut@exemplo.com', name: 'Aut', password: PASS, role: 'author' }), 'c').key;
 });
-test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 let recipe;
 

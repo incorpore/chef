@@ -125,7 +125,7 @@ test.before(async () => {
   })).data;
   await admin.req('POST', '/api/v1/recipes', { title: 'Salada simples', ingredients: 'alface\ntomate\nsal', steps: 'Lave as folhas.\nTempere.\nSirva.', status: 'published' });
 });
-test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('utensílios: detecta no preparo (com tamanho da forma) e ignora "de forma homogênea"', () => {
   const found = utensils.detect({ steps: [{ text: 'Bata no liquidificador. Despeje em uma forma redonda de 25 cm.' }, { text: 'Misture de forma homogênea e leve ao micro-ondas.' }], ingredients: [] });

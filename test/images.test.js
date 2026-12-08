@@ -47,7 +47,7 @@ test.before(async () => {
   auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: PASS, role: 'admin' });
   await req('POST', '/api/v1/auth/login', { body: { email: 'adm@exemplo.com', password: PASS } });
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('envio: foto de celular vira WebP, sem GPS/EXIF, girada e com no máximo 2560 px', async () => {
   // JPEG 4000×3000 "deitado" (orientação 6 = girar 90°) com localização GPS no EXIF

@@ -46,7 +46,7 @@ test.before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   auth.createUser({ email: 'adm@exemplo.com', name: 'Ana', password: PASS, role: 'admin' });
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 let client;
 let tokens;

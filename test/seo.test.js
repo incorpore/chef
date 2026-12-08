@@ -46,7 +46,7 @@ test.before(async () => {
 test.after(() => {
   server.close();
   db.close();
-  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 test('página da receita: título, descrição, canonical absoluto, robots e Open Graph', async () => {

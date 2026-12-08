@@ -99,7 +99,7 @@ test.before(async () => {
     db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(5000 - i * 100, r.id);
   });
 });
-test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('ferramentas novas no tools/list: só concluir_fotografia declara openai/fileParams; registrar_resultado_geracao não', async () => {
   const list = await (await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })).json();

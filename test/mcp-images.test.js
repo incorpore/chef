@@ -79,7 +79,7 @@ test.before(async () => {
   R.comCapa = mk('Torta com capa', 'a\nb', { cover: '/uploads/existente.jpg' });
   R.doAutor = mk('Receita do autor', 'x\ny', { author: authorId });
 });
-test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
 test('T01: todas as ferramentas de arquivo declaram openai/fileParams no tools/list', async () => {
   const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
