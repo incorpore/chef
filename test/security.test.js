@@ -68,7 +68,7 @@ test.before(async () => {
 test.after(() => {
   server.close();
   db.close();
-  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ }
 });
 test.beforeEach(() => sec.resetLimits());
 

@@ -49,7 +49,7 @@ test.before(async () => {
   R.none = recipes.create({ title: 'Sem fotos', ingredients: 'a\nb', steps: 'x\ny', status: 'published' }, adminId);
   db.get().prepare("INSERT INTO media_files (url, sha256_original, sha256_final, recipe_id, usage) VALUES ('/uploads/capa-a.webp', 'aa', 'bb', ?, 'capa')").run(R.a.id);
 });
-test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('auditar_midias_receitas: contagens por tipo; autor vê só as suas', async () => {
   const r = await call('auditar_midias_receitas', { detalhar: true });

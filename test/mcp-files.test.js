@@ -59,7 +59,7 @@ test.before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   key = auth.createApiKey(auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' }), 'c').key;
 });
-test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+test.after(() => { server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('T01: tools/list devolve _meta["openai/fileParams"] e o esquema exigido pela OpenAI', async () => {
   const tools = (await rpc('tools/list', {})).result.tools;

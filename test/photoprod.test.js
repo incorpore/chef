@@ -102,7 +102,7 @@ test.before(async () => {
     ['i', 'Escondidinho', 'mandioca\ncarne-seca'], ['j', 'Pão de queijo', 'polvilho\nqueijo minas'], ['k', 'Torta de limão', 'limão\nbiscoito'], ['l', 'Arroz doce', 'arroz\ncanela'], ['m', 'Canjica', 'milho branco\namendoim'], ['n', 'Cuscuz', 'flocão\nsardinha']];
   list.forEach(([k, t, ing], i) => mk(k, t, ing, 1000 - i * 50));
 });
-test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
 
 test('migração aplicada e ferramentas só para administradores', async () => {
   assert.ok(migrations.status(db.get()).every((m) => m.applied_at));
