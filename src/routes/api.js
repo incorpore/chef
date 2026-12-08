@@ -582,6 +582,13 @@ router.post('/producao-fotos/v2/gerar', auth.requireAdmin, (req, res) => res.sta
 router.get('/producao-fotos/v2/operacoes', auth.requireAdmin, (req, res) => res.json({ items: eng().operations({ limite: Number(req.query.limite) || 50 }) }));
 router.get('/producao-fotos/v2/fornecedores', auth.requireAdmin, (req, res) => res.json(eng().listProviders()));
 router.post('/producao-fotos/v2/fornecedores', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.fornecedor', String(req.body?.id || '').slice(0, 40)); res.json(eng().saveProvider(pctx(req), req.body || {})); });
+// 2.1: política, estado e pausa POR fornecedor/conta (só administrador; toda alteração vai para a auditoria)
+router.get('/producao-fotos/v2/fornecedores-status', auth.requireAdmin, (req, res) => res.json(eng().providersOverview()));
+router.get('/producao-fotos/v2/fornecedores/:id/politica', auth.requireAdmin, (req, res) => res.json(eng().providerPolicy(req.params.id)));
+router.put('/producao-fotos/v2/fornecedores/:id/politica', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.politica', String(req.params.id).slice(0, 40)); res.json(eng().configurePolicy(pctx(req), { ...(req.body || {}), id: req.params.id })); });
+router.get('/producao-fotos/v2/fornecedores/:id/status', auth.requireAdmin, (req, res) => res.json(eng().providerStatus(req.params.id)));
+router.post('/producao-fotos/v2/fornecedores/:id/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.fornecedor_pausar', String(req.params.id).slice(0, 40)); res.json(eng().pauseProvider(pctx(req), { ...(req.body || {}), id: req.params.id })); });
+router.post('/producao-fotos/v2/fornecedores/:id/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.fornecedor_retomar', String(req.params.id).slice(0, 40)); res.json(eng().resumeProvider(pctx(req), { id: req.params.id })); });
 router.get('/producao-fotos/v2/configuracao', auth.requireAdmin, (req, res) => res.json(eng().getSettings()));
 router.put('/producao-fotos/v2/configuracao', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.configuracao'); res.json(eng().saveSettings(pctx(req), req.body || {})); });
 router.post('/producao-fotos/v2/manual', auth.requireAdmin, wrap(async (req, res) => { auth.audit(req, 'fotos.manual', String(req.body?.codigo_receita || '').slice(0, 16)); res.json(await eng().manualAttach(pctx(req), req.body || {})); }));

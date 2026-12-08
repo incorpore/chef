@@ -5,7 +5,7 @@
 Protocolo `chef-img/1`. Funciona com qualquer cliente que fale MCP (JSON-RPC 2.0 em `POST /mcp`) e consiga usar pelo menos uma modalidade abaixo. Não exige SDK de fornecedor nem API paga.
 
 - **Receber uma imagem nunca publica nada e nunca consome autorização de geração.**
-- **Publicar continua exclusivo do controlador fotográfico** (`concluir_fotografia_universal` / `concluir_fotografia`), com as mesmas regras de sempre: reserva, token, código e hash da receita, nota ≥ 95, imagem repetida, marca-d'água, WebP 1536 × 1024, capa existente nunca substituída e limite de 5 autorizações em 6 h.
+- **Publicar continua exclusivo do controlador fotográfico** (`concluir_fotografia_universal` / `concluir_fotografia`), com as mesmas regras de sempre: reserva, token, código e hash da receita, nota ≥ 95, imagem repetida, marca-d'água, WebP 1536 × 1024, capa existente nunca substituída e a política do fornecedor (o ChatGPT tem cota local de 5 autorizações em 6 h; ver docs/PRODUCAO-FOTOGRAFICA.md §5).
 
 ## Autenticação
 
@@ -132,7 +132,7 @@ Os erros vêm em `codigo_erro`, com uma mensagem em português.
 | `falha_armazenamento` | Disco do servidor. Nada foi alterado; tente de novo. |
 | `sem_permissao` | Ação de administrador. |
 | `arquivo_necessario`, `arquivo_divergente`, `arquivo_id_invalido` | Na conclusão: envie a imagem (ou a mesma imagem registrada). |
-| Demais códigos da conclusão (`token_invalido`, `codigo_divergente`, `hash_divergente`, `imagem_repetida`, `capa_existente`, `receita_alterada`, `limite_janela`, …) | Regras do controlador fotográfico (README). |
+| Demais códigos da conclusão (`token_invalido`, `codigo_divergente`, `hash_divergente`, `imagem_repetida`, `capa_existente`, `receita_alterada`, `limite_fornecedor`, `fornecedor_em_pausa`, …) | Regras do controlador fotográfico (README). |
 
 ## Guia de recuperação
 

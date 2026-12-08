@@ -360,7 +360,7 @@ test('limite móvel: 5 autorizações em 6 h; retomar e concluir não contam; nu
   }
   assert.equal(await used(), 5);
   const sixth = await solicitar();
-  assert.equal(sixth.codigo_erro, 'limite_janela');
+  assert.equal(sixth.codigo_erro, 'limite_fornecedor');
   assert.ok(sixth.proxima_autorizacao_disponivel);
   advance(3.6); // a primeira saiu da janela de 6 h
   assert.equal((await solicitar()).status, 'ok');

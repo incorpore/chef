@@ -369,6 +369,94 @@ INSERT OR IGNORE INTO photo_worker_state (id) VALUES (1);
     },
     down(d) { d.exec('DROP INDEX IF EXISTS idx_photo_jobs_owner'); },
   },
+  {
+    id: '2026_12_photo_policies_v21',
+    description: 'Universal Image Production Engine 2.1: política, cota opcional e circuit breaker POR fornecedor/conta; contabilização separada (contou na cota, liberada, solicitação enviada); fim das pausas e cotas globais automáticas',
+    up(d) {
+      const add = (table, col, def) => { if (!d.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); };
+      // Política (tudo opcional: 0/vazio = sem restrição artificial do Chef)
+      add('photo_providers', 'model', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'account', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'modality', "TEXT NOT NULL DEFAULT 'externo'"); // interativo · agendado · api · local · manual · externo
+      add('photo_providers', 'client_pattern', "TEXT NOT NULL DEFAULT ''"); // regex do cliente (OAuth/chave/user-agent) obrigado a usar esta política
+      add('photo_providers', 'quota_enabled', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_providers', 'quota_group', "TEXT NOT NULL DEFAULT ''"); // integrações que dividem uma restrição real (mesma conta)
+      add('photo_providers', 'min_interval_s', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_providers', 'max_concurrency', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_providers', 'breaker_enabled', 'INTEGER NOT NULL DEFAULT 1');
+      add('photo_providers', 'breaker_max_failures', 'INTEGER NOT NULL DEFAULT 3');
+      add('photo_providers', 'breaker_pause_minutes', 'INTEGER NOT NULL DEFAULT 60');
+      add('photo_providers', 'breaker_recovery', "TEXT NOT NULL DEFAULT 'meio_aberto'");
+      add('photo_providers', 'counting_policy', "TEXT NOT NULL DEFAULT 'liberar_verificada'");
+      add('photo_providers', 'api_limits', "TEXT NOT NULL DEFAULT '{}'");
+      // Estado do circuit breaker e pausa administrativa (por integração)
+      add('photo_providers', 'breaker_state', "TEXT NOT NULL DEFAULT 'closed'");
+      add('photo_providers', 'breaker_until', 'TEXT');
+      add('photo_providers', 'breaker_opened_at', 'TEXT');
+      add('photo_providers', 'breaker_reason', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'breaker_probe_attempt', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'consecutive_failures', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_providers', 'last_failure_code', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'last_failure_kind', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'last_failure_at', 'TEXT');
+      add('photo_providers', 'admin_paused', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_providers', 'admin_pause_reason', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'admin_paused_by', "TEXT NOT NULL DEFAULT ''");
+      add('photo_providers', 'admin_paused_until', 'TEXT');
+      // Contabilização das tentativas (o histórico nunca é apagado)
+      add('photo_generation_attempts', 'counts_quota', 'INTEGER NOT NULL DEFAULT 1');
+      add('photo_generation_attempts', 'request_sent_at', 'TEXT');
+      add('photo_generation_attempts', 'started_at', 'TEXT');
+      add('photo_generation_attempts', 'released_at', 'TEXT');
+      add('photo_generation_attempts', 'release_reason', "TEXT NOT NULL DEFAULT ''");
+      add('photo_generation_attempts', 'outcome', "TEXT NOT NULL DEFAULT ''"); // nao_iniciada · recusada · desconhecido · gerada
+      d.exec('CREATE INDEX IF NOT EXISTS idx_photo_attempts_provider ON photo_generation_attempts(provider_id, authorized_at)');
+      // Anexos manuais nunca foram geração: não contam em cota nenhuma
+      d.exec("UPDATE photo_generation_attempts SET counts_quota = 0 WHERE provider_id = 'manual' OR origin = 'manual'");
+
+      // O limite global antigo vira a política LOCAL e conservadora do ChatGPT (não é a cota oficial da OpenAI)
+      const setting = (k, def) => { const r = d.prepare('SELECT value FROM photo_engine_settings WHERE key = ?').get(k); return r ? Number(r.value) : def; };
+      const lim = setting('limite_global', 5);
+      const win = setting('janela_horas', 6);
+      const backup = JSON.stringify({ limite_global: d.prepare("SELECT value FROM photo_engine_settings WHERE key = 'limite_global'").get()?.value ?? null, janela_horas: d.prepare("SELECT value FROM photo_engine_settings WHERE key = 'janela_horas'").get()?.value ?? null, intervalo_minimo_segundos: d.prepare("SELECT value FROM photo_engine_settings WHERE key = 'intervalo_minimo_segundos'").get()?.value ?? null, controller: d.prepare('SELECT * FROM photo_controller WHERE id = 1').get() || null });
+      d.prepare("INSERT INTO photo_engine_settings (key, value, updated_by) VALUES ('backup_v20', ?, 'migração 2.1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(backup);
+      const minInt = setting('intervalo_minimo_segundos', 0);
+      // limite global deixa de existir como cota de geração (o novo "limite_global" é um teto de infraestrutura, 0 = desligado)
+      d.exec("DELETE FROM photo_engine_settings WHERE key IN ('limite_global', 'intervalo_minimo_segundos')");
+
+      const seed = d.prepare(`INSERT INTO photo_providers (id, name, kind, mode, enabled, modality, client_pattern, quota_enabled, window_limit, window_hours, quota_group, min_interval_s, breaker_max_failures, breaker_pause_minutes, counting_policy, model)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
+      seed.run('chatgpt', 'ChatGPT — uso interativo (gerador nativo, arquivo openai/fileParams)', 'mcp_externo', 'externo', 1, 'interativo', 'openai|chatgpt', 1, lim, win, 'openai-chatgpt', minInt, 3, 60, 'liberar_verificada', 'gerador nativo do ChatGPT');
+      seed.run('chatgpt-agendado', 'ChatGPT — tarefas agendadas', 'mcp_externo', 'externo', 1, 'agendado', 'openai|chatgpt', 1, lim, win, 'openai-chatgpt', minInt, 3, 120, 'conservadora', 'gerador nativo do ChatGPT');
+      seed.run('manual', 'Envio manual / imagem já existente (sem geração)', 'personalizado', 'externo', 1, 'manual', '', 0, 0, 6, '', 0, 3, 60, 'liberar_verificada', '');
+      seed.run('gerador-local', 'Gerador local (modelo próprio; sem cota artificial)', 'local', 'externo', 0, 'local', '', 0, 0, 6, '', 0, 5, 15, 'liberar_verificada', '');
+      // O ChatGPT existente recebe a política local (5/6 h por padrão); o MCP externo fica sem cota artificial
+      d.prepare("UPDATE photo_providers SET modality = 'interativo', client_pattern = 'openai|chatgpt', quota_enabled = 1, window_limit = CASE WHEN window_limit > 0 THEN window_limit ELSE ? END, window_hours = ?, quota_group = 'openai-chatgpt', min_interval_s = ? WHERE id = 'chatgpt'").run(lim, win, minInt);
+      d.exec("UPDATE photo_providers SET modality = 'externo', quota_enabled = CASE WHEN window_limit > 0 THEN 1 ELSE 0 END WHERE id = 'mcp-externo'");
+      d.exec("UPDATE photo_providers SET quota_enabled = 1 WHERE window_limit > 0 AND id NOT IN ('chatgpt', 'mcp-externo', 'chatgpt-agendado')");
+
+      // Pausa GLOBAL automática deixa de existir: o circuito global aberto volta a funcionar; as falhas ficam com o fornecedor
+      const c = d.prepare('SELECT * FROM photo_controller WHERE id = 1').get();
+      if (c && c.state === 'circuit_open') {
+        d.prepare("UPDATE photo_controller SET state = 'running', reason = '', circuit_until = NULL, changed_by = 'migração 2.1', updated_at = datetime('now') WHERE id = 1").run();
+        d.prepare("UPDATE photo_providers SET consecutive_failures = ?, breaker_state = 'open', breaker_until = ?, breaker_opened_at = datetime('now'), breaker_reason = ? WHERE id = 'chatgpt'").run(c.consecutive_tech_failures || 0, c.circuit_until, `herdado da pausa global da versão 2.0: ${c.reason}`.slice(0, 200));
+        d.prepare("INSERT INTO photo_audit_logs (event, detail, actor) VALUES ('migracao.v21', ?, 'migração')").run(`pausa global automática convertida em pausa só do fornecedor chatgpt (até ${c.circuit_until} UTC)`);
+      }
+      d.exec("UPDATE photo_controller SET consecutive_tech_failures = 0 WHERE id = 1");
+      d.prepare("INSERT INTO photo_audit_logs (event, detail, actor) VALUES ('migracao.v21', ?, 'migração')").run(`limite global ${lim}/${win} h migrado para a política local do ChatGPT (grupo openai-chatgpt); demais fornecedores sem cota artificial`);
+    },
+    down(d) {
+      // Volta à 2.0 sem apagar nada: restaura o limite global salvo; as colunas novas ficam (inofensivas para a 2.0)
+      const b = d.prepare("SELECT value FROM photo_engine_settings WHERE key = 'backup_v20'").get();
+      const v = b ? JSON.parse(b.value) : {};
+      const put = (k, val) => { if (val != null) d.prepare("INSERT INTO photo_engine_settings (key, value, updated_by) VALUES (?, ?, 'rollback 2.1') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(k, String(val)); };
+      const ch = d.prepare("SELECT window_limit, window_hours, min_interval_s FROM photo_providers WHERE id = 'chatgpt'").get();
+      put('limite_global', v.limite_global ?? ch?.window_limit ?? 5);
+      put('janela_horas', v.janela_horas ?? ch?.window_hours ?? 6);
+      put('intervalo_minimo_segundos', v.intervalo_minimo_segundos ?? ch?.min_interval_s ?? 0);
+      d.exec('DROP INDEX IF EXISTS idx_photo_attempts_provider');
+    },
+  },
 ];
 
 function ensure(d) {

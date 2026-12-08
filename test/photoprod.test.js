@@ -221,7 +221,8 @@ test('sexta autorização em 6 h é negada (resultado desconhecido não devolve 
   assert.equal(u.saldo_devolvido, false);
   assert.equal(attempt(s.tentativa_id).state, 'unknown');
   const sixth = await solicitar();
-  assert.equal(sixth.codigo_erro, 'limite_janela');
+  assert.equal(sixth.codigo_erro, 'limite_fornecedor', 'cota LOCAL da integração chatgpt (política 2.1, padrão 5/6 h)');
+  assert.match(sixth.erro, /chatgpt/);
   firstAuth = db.get().prepare('SELECT MIN(authorized_at) t FROM photo_generation_attempts').get().t;
   assert.equal(sixth.proxima_autorizacao_disponivel, new Date(Date.parse(`${firstAuth.replace(' ', 'T')}Z`) + 6 * 3600e3).toISOString());
   const st = await mcp('obter_status_producao_fotografica', {});
@@ -241,7 +242,7 @@ test('imagem duplicada (igual a uma já publicada) é recusada', async () => {
   assert.notEqual(job(S1.trabalho_id).state, 'completed');
 });
 
-test('falhas de marca-d\'água, WebP e banco: nada publicado, aprovação mantida, circuit breaker após 3 falhas técnicas', async () => {
+test('falhas de marca-d\'água, WebP e banco: nada publicado, aprovação mantida; falha de infraestrutura alerta mas NÃO pausa a geração (2.1)', async () => {
   advance(7);
   const s = await solicitar();
   assert.equal(s.status, 'ok', JSON.stringify(s));
@@ -258,9 +259,10 @@ test('falhas de marca-d\'água, WebP e banco: nada publicado, aprovação mantid
     assert.equal(cover(recipes.getByCode(s.codigo_receita)), '');
   }
   const st = await mcp('obter_status_producao_fotografica', {});
-  assert.equal(st.estado_controlador, 'circuit_open');
-  assert.match(st.alerta, /3 falhas técnicas/);
-  assert.equal((await solicitar()).codigo_erro, 'pausa_por_falhas');
+  assert.equal(st.estado_controlador, 'running', 'sem pausa global automática');
+  assert.match(st.alerta, /3 falhas de infraestrutura/);
+  assert.ok(!st.bloqueios_ativos.some((b) => b.tipo === 'pausa_por_falhas'), 'nenhum fornecedor foi pausado por falha de publicação');
+  assert.equal(db.get().prepare("SELECT breaker_state FROM photo_providers WHERE id = 'chatgpt'").get().breaker_state, 'closed');
   const p = await publicar(s, 'p5'); // publicação da imagem já aprovada continua permitida
   assert.equal(p.status, 'ok', JSON.stringify(p));
   assert.equal(webps(), n + 1);

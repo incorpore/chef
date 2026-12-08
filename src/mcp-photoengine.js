@@ -34,28 +34,28 @@ const V2 = '/producao-fotos/v2';
 
 const TOOLS = [
   ['descobrir_capacidades_fotograficas', 'admin', 'Descobrir capacidades fotográficas',
-    'Comece por aqui. Modalidades de envio de imagem (base64, url, fragmentos, upload HTTP, arquivo_id, arquivo nativo do ChatGPT), formatos, limites de arquivo e de produção, estados, modos (externo, integrado, manual), critérios de qualidade, versões, capacidades opcionais e exemplos.',
+    'Comece por aqui. Modalidades de envio de imagem (base64, url, fragmentos, upload HTTP, arquivo_id, arquivo nativo do ChatGPT), formatos, limites de arquivo, fornecedores ativos e a política de cada um (não há cota global), estados, modos (externo, integrado, manual, imagem já existente), critérios de qualidade, versões, capacidades opcionais e exemplos.',
     { type: 'object', properties: {}, additionalProperties: false }, READ,
     safe(async (a, call) => call('GET', `${V2}/capacidades`)), { structured: true }],
 
   ['obter_proxima_tarefa_fotografica', 'admin', 'Obter próxima tarefa fotográfica',
     'Reserva UMA receita (a mais popular sem foto, sem duplicadas) e devolve trabalho_id, tentativa_id, código, título, ingredientes, preparo, descrição fotográfica, prompt de geração independente do fornecedor, prompt negativo, hash do conteúdo, prazo, modalidades de envio e chave de idempotência. A reserva NÃO autoriza gerar e NÃO consome o limite: chame autorizar_geracao_fotografica antes de gerar. Não devolve segredo: os passos seguintes usam só trabalho_id e tentativa_id, e o servidor confere que você (usuário autenticado) é o dono do trabalho. Outra conversa ou cliente autenticado na mesma conta pode continuar.',
-    { type: 'object', properties: { ...KEY, fornecedor: str('Opcional: id do fornecedor (padrão mcp-externo; ChatGPT: chatgpt)') }, required: ['idempotency_key'], additionalProperties: false },
+    { type: 'object', properties: { ...KEY, fornecedor: str('Opcional: id do fornecedor/integração (veja listar_fornecedores_fotograficos). Padrão: a integração que reconhece o seu cliente (ex.: chatgpt) ou mcp-externo, sem cota artificial') }, required: ['idempotency_key'], additionalProperties: false },
     WRITE, safe(async (a, call) => call('POST', `${V2}/tarefa`, a)), { structured: true }],
 
   ['autorizar_geracao_fotografica', 'admin', 'Autorizar geração fotográfica',
-    'Autoriza, de forma atômica, UMA geração para a tentativa reservada, respeitando o limite global (padrão 5 em 6 h, janela móvel), o do fornecedor, por conta, intervalo mínimo e orçamento. Nunca autoriza duas vezes a mesma tentativa (repetir devolve a mesma autorização). Depois: gere UMA imagem e entregue com entregar_fotografia.',
+    'Autoriza, de forma atômica, UMA geração para a tentativa reservada, respeitando a política do fornecedor (pausa, proteção contra falhas, cota local opcional — ex.: ChatGPT 5 em 6 h —, intervalo, concorrência, orçamento) e as proteções de infraestrutura do Chef. Não existe cota global: a pausa ou a cota de um fornecedor não afeta os outros. Nunca autoriza duas vezes a mesma tentativa (repetir devolve a mesma autorização). Depois: gere UMA imagem e entregue com entregar_fotografia.',
     { type: 'object', properties: { ...IDS, fornecedor: str('Opcional: id do fornecedor que vai gerar'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'idempotency_key'], additionalProperties: false },
     WRITE, safe(async (a, call) => call('POST', `${V2}/autorizar`, a)), { structured: true }],
 
   ['entregar_fotografia', 'admin', 'Entregar fotografia (receber, avaliar e enfileirar publicação)',
-    'Ferramenta preferencial quando você já tem a imagem gerada. Em UMA chamada: recebe a imagem (fonte base64/url, arquivo_id de uma transferência ou, no ChatGPT, o parâmetro nativo "arquivo"), persiste os bytes, registra a sua avaliação vinculada ao SHA-256 do arquivo e, se aprovada (nota ≥ 95, fidelidade confirmada, nenhuma rejeição obrigatória), enfileira a publicação. Devolve na hora o estado e o operacao_id: o worker do servidor aplica a marca-d\'água, converte para WebP 1536×1024 e publica mesmo que você desconecte. Sem avaliação, a imagem fica guardada aguardando avaliador. Reenviar a mesma imagem não consome autorização.',
+    'Ferramenta preferencial quando você já tem a imagem. Com trabalho_id + tentativa_id: entrega a imagem da geração autorizada. Só com codigo_receita (sem trabalho_id): imagem que JÁ existe, sem autorização de geração e sem contar em cota (funciona com fornecedores pausados; nunca substitui capa existente). Em UMA chamada: recebe a imagem (fonte base64/url, arquivo_id de uma transferência ou, no ChatGPT, o parâmetro nativo "arquivo"), persiste os bytes, registra a sua avaliação vinculada ao SHA-256 do arquivo e, se aprovada (nota ≥ 95, fidelidade confirmada, nenhuma rejeição obrigatória), enfileira a publicação. Devolve na hora o estado e o operacao_id: o worker do servidor aplica a marca-d\'água, converte para WebP 1536×1024 e publica mesmo que você desconecte. Sem avaliação, a imagem fica guardada aguardando avaliador. Reenviar a mesma imagem não consome autorização.',
     { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: {
-      ...IDS, fonte: FONTE, arquivo_id: str('Arquivo interno img_… (de receber_imagem_universal ou finalizar_transferencia_imagem)'), arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Outros clientes: use fonte ou arquivo_id.' },
+      ...IDS, codigo_receita: str('Alternativa a trabalho_id/tentativa_id: código da receita SEM capa, para enviar uma imagem que já existe (não é geração)'), fonte: FONTE, arquivo_id: str('Arquivo interno img_… (de receber_imagem_universal ou finalizar_transferencia_imagem)'), arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Outros clientes: use fonte ou arquivo_id.' },
       avaliacao: AVALIACAO, publicar: bool('Padrão true: enfileira a publicação se aprovada'), autorizar_se_necessario: bool('Se a reserva ainda não foi autorizada e a imagem JÁ existe, autoriza agora (conta no limite)'),
       cliente: { type: 'object', description: 'Opcional: quem envia (registrado como declarado)', properties: { cliente: str(''), fornecedor: str(''), modelo: str(''), versao: str('') }, additionalProperties: false },
       ...KEY,
-    }, required: ['trabalho_id', 'tentativa_id', 'idempotency_key'], additionalProperties: false },
+    }, required: ['idempotency_key'], additionalProperties: false },
     { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', `${V2}/entregar`, a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
 
   ['registrar_avaliacao_imagem', 'admin', 'Registrar avaliação de imagem',
@@ -84,7 +84,7 @@ const TOOLS = [
     safe(async (a, call) => call('POST', `${V2}/reconciliar`, {})), { structured: true }],
 
   ['diagnosticar_producao_universal', 'admin', 'Diagnosticar produção (universal)',
-    'Diagnóstico por componente: gateway MCP, registro de fornecedores (limites, falhas, credencial configurada — sem mostrar valores), fila persistente, recebimento e transferências, armazenamento, qualidade, worker (heartbeat, leases), publicação transacional, recuperação, monitoramento e limites, com a próxima ação recomendada.',
+    'Diagnóstico por componente: gateway MCP, registro de fornecedores (circuito de cada um, pausas, cota local, falhas, credencial configurada — sem mostrar valores), fila persistente, recebimento e transferências, armazenamento, qualidade, worker (heartbeat, leases), publicação transacional, recuperação, monitoramento e limites, com a próxima ação recomendada.',
     { type: 'object', properties: {}, additionalProperties: false }, READ,
     safe(async (a, call) => call('GET', `${V2}/diagnostico`)), { structured: true }],
 
@@ -92,6 +92,45 @@ const TOOLS = [
     'Modo integrado: reserva a próxima receita, autoriza UMA geração e pede a imagem a um fornecedor configurado pelo administrador (integração direta). O worker acompanha por consulta ou webhook e guarda a imagem; depois ela aguarda avaliação. Fornecedores pagos só funcionam se o administrador autorizou explicitamente.',
     { type: 'object', properties: { fornecedor: str('id do fornecedor (modo integrado)'), ...KEY }, required: ['fornecedor', 'idempotency_key'], additionalProperties: false },
     { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', `${V2}/gerar`, a)), { structured: true }],
+
+  // 2.1 — políticas por fornecedor/conta
+  ['listar_fornecedores_fotograficos', 'admin', 'Listar fornecedores fotográficos',
+    'Fornecedores/contas/integrações cadastrados com política, disponibilidade para gerar, estado do circuito (CLOSED, OPEN, HALF_OPEN, DISABLED), pausa administrativa, cota local (se houver) e contadores de 7 dias (autorizações, gerações efetivas, falhas, não iniciadas, liberadas, desconhecidas, imagens recebidas, publicadas, custo conhecido). Nunca mostra valores de credenciais.',
+    { type: 'object', properties: {}, additionalProperties: false }, READ,
+    safe(async (a, call) => call('GET', `${V2}/fornecedores-status`)), { structured: true }],
+
+  ['consultar_politica_fornecedor', 'admin', 'Consultar política de fornecedor',
+    'Política de UM fornecedor: modelo, conta, modalidade, cota (opcional, local), grupo de cota, intervalo mínimo, concorrência, orçamento, falhas para pausar, duração da pausa, recuperação e contabilização, com os valores aceitos.',
+    { type: 'object', properties: { fornecedor: str('id do fornecedor (ex.: chatgpt, mcp-externo)') }, required: ['fornecedor'], additionalProperties: false }, READ,
+    safe(async (a, call) => call('GET', `${V2}/fornecedores/${encodeURIComponent(a.fornecedor)}/politica`)), { structured: true }],
+
+  ['configurar_politica_fornecedor', 'admin', 'Configurar política de fornecedor',
+    'Altera a política de UM fornecedor (só administrador; fica na auditoria). Todos os limites são opcionais: 0 ou cota_ativa=false = sem restrição artificial do Chef. A cota é uma política local e nunca serve para contornar a cota oficial do fornecedor. Campos: ativo, cota_ativa, limite_geracoes, janela_horas, grupo_cota, intervalo_minimo_segundos, concorrencia, custo_centavos, orcamento_diario_centavos, orcamento_mensal_centavos, protecao_falhas, falhas_para_pausar, pausa_minutos, recuperacao (meio_aberto|automatica|manual), contabilizacao (conservadora|liberar_verificada|liberar_declarada), modelo, conta, modalidade, cliente_identificado_por, limites_api.',
+    { type: 'object', properties: {
+      fornecedor: str('id do fornecedor'), ativo: bool('Ativa/desativa o fornecedor'), cota_ativa: bool('Liga a cota local'), limite_geracoes: int('Gerações na janela (0 = sem limite)', { minimum: 0 }), janela_horas: int('Janela móvel em horas', { minimum: 1, maximum: 720 }),
+      grupo_cota: str('Integrações que dividem a MESMA restrição real (ex.: openai-chatgpt)'), intervalo_minimo_segundos: int('0 = sem intervalo', { minimum: 0 }), concorrencia: int('Trabalhos ativos deste fornecedor (0 = sem limite próprio)', { minimum: 0 }),
+      custo_centavos: int('Custo conhecido por geração', { minimum: 0 }), orcamento_diario_centavos: int('0 = sem orçamento', { minimum: 0 }), orcamento_mensal_centavos: int('0 = sem orçamento', { minimum: 0 }),
+      protecao_falhas: bool('Circuit breaker deste fornecedor'), falhas_para_pausar: int('Falhas técnicas seguidas para pausar SÓ este fornecedor', { minimum: 1 }), pausa_minutos: int('Duração da pausa', { minimum: 1 }),
+      recuperacao: str('Depois da pausa', { enum: ['meio_aberto', 'automatica', 'manual'] }), contabilizacao: str('Quando devolver capacidade de geração não iniciada', { enum: ['conservadora', 'liberar_verificada', 'liberar_declarada'] }),
+      modelo: str(''), conta: str(''), modalidade: str('', { enum: ['interativo', 'agendado', 'api', 'local', 'manual', 'externo'] }), cliente_identificado_por: str('Expressão regular do cliente (OAuth/chave/user-agent) obrigado a usar esta política'),
+      limites_api: { type: 'object', description: 'Limites específicos da API (informativos)' },
+    }, required: ['fornecedor'], additionalProperties: false },
+    { ...WRITE, destructiveHint: true }, safe(async (a, call) => { const { fornecedor, ...rest } = a; return call('PUT', `${V2}/fornecedores/${encodeURIComponent(fornecedor)}/politica`, rest); }), { structured: true }],
+
+  ['obter_status_fornecedor', 'admin', 'Status de fornecedor',
+    'Estado de UM fornecedor: disponível para gerar, circuito, pausa, cota local e próxima autorização, última falha, contadores de 7 dias e histórico de erros.',
+    { type: 'object', properties: { fornecedor: str('id do fornecedor') }, required: ['fornecedor'], additionalProperties: false }, READ,
+    safe(async (a, call) => call('GET', `${V2}/fornecedores/${encodeURIComponent(a.fornecedor)}/status`)), { structured: true }],
+
+  ['pausar_fornecedor_fotografico', 'admin', 'Pausar fornecedor fotográfico',
+    'Pausa SÓ este fornecedor para novas autorizações de geração. Os outros fornecedores, o recebimento de imagens já geradas, a avaliação e a publicação continuam.',
+    { type: 'object', properties: { fornecedor: str('id do fornecedor'), motivo: str('Opcional'), minutos: int('Opcional: retoma sozinho depois (1–10080)', { minimum: 1, maximum: 10080 }) }, required: ['fornecedor'], additionalProperties: false },
+    { ...WRITE, destructiveHint: true }, safe(async (a, call) => call('POST', `${V2}/fornecedores/${encodeURIComponent(a.fornecedor)}/pausar`, { motivo: a.motivo, minutos: a.minutos })), { structured: true }],
+
+  ['retomar_fornecedor_fotografico', 'admin', 'Retomar fornecedor fotográfico',
+    'Retoma este fornecedor: tira a pausa administrativa, fecha o circuito e zera as falhas seguidas. Não apaga histórico.',
+    { type: 'object', properties: { fornecedor: str('id do fornecedor') }, required: ['fornecedor'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', `${V2}/fornecedores/${encodeURIComponent(a.fornecedor)}/retomar`, {})), { structured: true }],
 ];
 
 module.exports = { TOOLS };

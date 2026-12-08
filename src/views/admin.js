@@ -830,12 +830,12 @@ function auditPage({ user }) {
 function photoProdPage({ user }) {
   return adminLayout({ title: 'Produção de fotos', user, active: 'photoprod', scripts: ['/js/photoprod.js'], body: `
     <header class="admin-head"><h1>Produção de fotos</h1><div class="pp-actions">
-      <button class="btn btn-ghost" data-pp-pause>Pausar</button> <button class="btn btn-primary" data-pp-resume hidden>Retomar</button>
+      <button class="btn btn-ghost" data-pp-pause title="Manutenção: bloqueia novas gerações em todos os fornecedores; o recebimento de imagens continua">Pausar tudo (manutenção)</button> <button class="btn btn-primary" data-pp-resume hidden>Retomar</button>
       <button class="btn btn-ghost" data-pp-recover>Recuperar interrompidos</button>
       <a class="btn btn-ghost" href="/api/v1/producao-fotos/relatorio.csv" download>${icon('download')} Exportar CSV</a></div></header>
     <section class="panel pp-state" data-pp-state><p>Carregando…</p></section>
     <div class="stats" data-pp-stats></div>
-    <section class="panel"><h2>Como funciona</h2><p>O ChatGPT pede uma receita por vez com <code>solicitar_proxima_fotografia</code> (as mais populares primeiro, sem duplicadas), gera <b>uma</b> imagem, avalia (nota mínima 95/100) e publica com <code>publicar_fotografia_validada</code>. O servidor controla a fila, o limite de <b>5 autorizações a cada 6 horas</b> (janela móvel; toda autorização conta, inclusive as de resultado desconhecido), as reservas, a recuperação e nunca troca uma capa existente. Gerações feitas direto no ChatGPT, fora desse fluxo, não podem ser contadas pelo servidor. A avaliação é um julgamento do agente com visão, não uma garantia matemática de qualidade.</p></section>
+    <section class="panel"><h2>Como funciona</h2><p>O ChatGPT pede uma receita por vez com <code>solicitar_proxima_fotografia</code> (as mais populares primeiro, sem duplicadas), gera <b>uma</b> imagem, avalia (nota mínima 95/100) e publica com <code>publicar_fotografia_validada</code>. O servidor controla a fila, as reservas, a recuperação e nunca troca uma capa existente. <b>Não há cota nem pausa global</b>: cada fornecedor/conta tem a própria política (abaixo, em <a href="#fornecedores">Fornecedores e políticas</a>). O ChatGPT usa por padrão uma cota <b>local e conservadora</b> de 5 gerações a cada 6 horas (janela móvel; toda autorização conta, inclusive as de resultado desconhecido) — é uma regra do Chef, não a cota oficial da OpenAI. Se um fornecedor falhar seguidamente, só ele entra em pausa. Gerações feitas direto no ChatGPT, fora desse fluxo, não podem ser contadas pelo servidor. A avaliação é um julgamento do agente com visão, não uma garantia matemática de qualidade.</p></section>
     <section class="panel"><h2>Revisão manual e bloqueados</h2><table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Motivo</th><th></th></tr></thead><tbody data-pp-review></tbody></table></section>
     <section class="panel"><h2>Tentativas</h2><table class="table table-admin pp-table"><thead><tr><th>Prévia</th><th>Receita</th><th>Resultado</th><th>Nota</th><th>Quando</th></tr></thead><tbody data-pp-attempts></tbody></table></section>
     <section class="panel"><h2>Fila</h2><form class="admin-filter" data-pp-filter><select name="estado"><option value="">Todos os estados</option>${['pending', 'retry_wait', 'generation_authorized', 'generating', 'generated', 'approved', 'uploading', 'completed', 'manual_review', 'blocked', 'failed', 'skipped'].map((s) => `<option>${s}</option>`).join('')}</select></form>
@@ -863,10 +863,31 @@ function photoProdPage({ user }) {
           <label class="pe-check"><input name="fidelidade_confirmada" type="checkbox"> <span>A foto mostra exatamente o prato da receita</span></label>
           <label class="field"><span>Justificativa</span><input name="justificativa" required minlength="20" maxlength="1000"></label></fieldset>
         <div><button class="btn btn-primary">Anexar e publicar</button></div></form></section>
-    <section class="panel"><h2>Fornecedores</h2><table class="table table-admin pp-table"><thead><tr><th>Fornecedor</th><th>Tipo / modo</th><th>Situação</th><th>Limites</th><th>Credencial</th></tr></thead><tbody data-pe-providers></tbody></table>
+    <section class="panel" id="fornecedores"><h2>Fornecedores e políticas</h2>
+      <p class="hint">Cada linha é uma integração (fornecedor + conta + modelo + modalidade). Cota, pausa por falhas, intervalo e concorrência valem <b>só para ela</b>. Circuito: <b>CLOSED</b> normal · <b>OPEN</b> em pausa preventiva · <b>HALF_OPEN</b> uma tentativa de teste · <b>DISABLED</b> proteção desligada. Contadores dos últimos 7 dias.</p>
+      <table class="table table-admin pp-table"><thead><tr><th>Fornecedor</th><th>Situação</th><th>Política</th><th>7 dias</th><th></th></tr></thead><tbody data-pe-providers></tbody></table>
+      <form class="pe-form" data-pe-policy hidden>
+        <h3 class="pe-review-title" data-pe-policy-title></h3><input type="hidden" name="id">
+        <label class="pe-check"><input name="ativo" type="checkbox"> <span>Fornecedor ativo</span></label>
+        <label class="pe-check"><input name="cota_ativa" type="checkbox"> <span>Cota local do Chef</span></label>
+        <label class="field"><span>Gerações na janela</span><input name="limite_geracoes" type="number" min="0"></label>
+        <label class="field"><span>Janela (horas)</span><input name="janela_horas" type="number" min="1" max="720"></label>
+        <label class="field"><span>Grupo de cota (mesma conta)</span><input name="grupo_cota" maxlength="40"></label>
+        <label class="field"><span>Intervalo mínimo (s)</span><input name="intervalo_minimo_segundos" type="number" min="0"></label>
+        <label class="field"><span>Concorrência (0 = sem limite próprio)</span><input name="concorrencia" type="number" min="0"></label>
+        <label class="field"><span>Custo por geração (centavos)</span><input name="custo_centavos" type="number" min="0"></label>
+        <label class="field"><span>Orçamento diário (centavos)</span><input name="orcamento_diario_centavos" type="number" min="0"></label>
+        <label class="field"><span>Orçamento mensal (centavos)</span><input name="orcamento_mensal_centavos" type="number" min="0"></label>
+        <label class="pe-check"><input name="protecao_falhas" type="checkbox"> <span>Pausar este fornecedor após falhas seguidas</span></label>
+        <label class="field"><span>Falhas para pausar</span><input name="falhas_para_pausar" type="number" min="1"></label>
+        <label class="field"><span>Pausa (minutos)</span><input name="pausa_minutos" type="number" min="1"></label>
+        <label class="field"><span>Depois da pausa</span><select name="recuperacao"><option value="meio_aberto">uma tentativa de teste</option><option value="automatica">volta direto</option><option value="manual">só retomada manual</option></select></label>
+        <label class="field"><span>Geração não iniciada</span><select name="contabilizacao"><option value="liberar_verificada">devolve só se o Chef comprovar</option><option value="conservadora">nunca devolve</option><option value="liberar_declarada">aceita declaração do cliente</option></select></label>
+        <label class="field"><span>Cliente obrigado a usar esta política (regex)</span><input name="cliente_identificado_por" maxlength="200"></label>
+        <div><button class="btn btn-primary">Salvar política</button> <button type="button" class="btn btn-ghost" data-pe-policy-cancel>Cancelar</button></div></form>
       <details><summary>Cadastrar ou alterar fornecedor (JSON)</summary><p class="hint">Credenciais: informe só o NOME da variável de ambiente (<code>credencial_env</code>); o valor nunca vai para o banco. Fornecedor pago exige <code>"autorizar_pago": true</code>. Integração direta: <code>http_generico</code>; os demais entram como agentes MCP (modo externo).</p>
-        <form data-pe-provider><textarea name="json" rows="8" class="mono">{"id": "meu-gerador", "nome": "Meu gerador", "tipo": "http_generico", "modo": "integrado", "ativo": false, "endpoint": "https://", "credencial_env": "MEU_GERADOR_TOKEN", "suporta_consulta": false, "limite_janela": 0}</textarea><div><button class="btn">Salvar fornecedor</button></div></form></details></section>
-    <section class="panel"><h2>Limites e prazos</h2><form class="pe-form" data-pe-settings></form></section>` });
+        <form data-pe-provider><textarea name="json" rows="8" class="mono">{"id": "meu-gerador", "nome": "Meu gerador", "tipo": "http_generico", "modo": "integrado", "ativo": false, "endpoint": "https://", "credencial_env": "MEU_GERADOR_TOKEN", "suporta_consulta": false, "cota_ativa": false}</textarea><div><button class="btn">Salvar fornecedor</button></div></form></details></section>
+    <section class="panel"><h2>Proteções de infraestrutura e prazos</h2><p class="hint">Valem para o Chef inteiro e não são cotas de fornecedor. <code>limite global</code> e <code>intervalo minimo segundos</code>: 0 = desligado.</p><form class="pe-form" data-pe-settings></form></section>` });
 }
 
 function linksPage({ user }) {

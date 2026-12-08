@@ -2,16 +2,17 @@
 /**
  * Configuração da produção fotográfica (limites, concorrência, orçamento, prazos), guardada no banco
  * (photo_engine_settings) e editável pelo painel ou pela API. Valores ausentes usam o padrão abaixo.
- * Os padrões preservam o comportamento comprovado: 5 autorizações em qualquer janela móvel de 6 h.
+ * 2.1: nada aqui é cota de fornecedor. Cotas, pausas por falha, intervalo e concorrência de GERAÇÃO ficam na política de
+ * cada fornecedor/conta (src/photopolicy.js). Aqui só ficam proteções de infraestrutura do próprio Chef, todas opcionais.
  */
 const db = require('./db');
 
 const DEFAULTS = {
-  limite_global: 5, // autorizações de geração na janela móvel
+  limite_global: 0, // teto de INFRAESTRUTURA (todas as integrações somadas) na janela; 0 = desligado. Não é cota de fornecedor
   janela_horas: 6,
-  concorrencia: 3, // trabalhos ativos ao mesmo tempo (reservados, autorizados, gerando, aguardando avaliação, publicando)
-  intervalo_minimo_segundos: 0, // entre duas autorizações
-  max_tentativas: 4, // por receita, antes de "failed"
+  concorrencia: 10, // trabalhos ativos ao mesmo tempo (reservados, autorizados, gerando, aguardando avaliação, publicando)
+  intervalo_minimo_segundos: 0, // entre duas autorizações de QUALQUER integração (proteção de infraestrutura; 0 = desligado)
+  max_tentativas: 4, // gerações por receita antes de "failed" (proteção contra laço; não conta gerações liberadas)
   orcamento_diario_centavos: 0, // 0 = sem orçamento (só faz sentido com fornecedores pagos)
   orcamento_mensal_centavos: 0,
   limite_por_conta: 0, // autorizações por conta na janela (0 = sem limite próprio)
@@ -24,7 +25,7 @@ const DEFAULTS = {
   consultas_sem_progresso: 30, // consultas ao fornecedor sem novidade antes de desistir (modo integrado)
 };
 const BOUNDS = {
-  limite_global: [1, 1000], janela_horas: [1, 168], concorrencia: [1, 50], intervalo_minimo_segundos: [0, 86400], max_tentativas: [1, 50],
+  limite_global: [0, 1000], janela_horas: [1, 168], concorrencia: [1, 50], intervalo_minimo_segundos: [0, 86400], max_tentativas: [1, 50],
   orcamento_diario_centavos: [0, 1e9], orcamento_mensal_centavos: [0, 1e10], limite_por_conta: [0, 1000], reserva_minutos: [2, 240], autorizacao_minutos: [5, 720],
   recuperacao_horas: [1, 720], worker_intervalo_ms: [200, 600000], worker_lease_segundos: [15, 3600], operacao_max_execucoes: [1, 100], consultas_sem_progresso: [1, 10000],
 };

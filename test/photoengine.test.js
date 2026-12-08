@@ -320,11 +320,11 @@ test('9/10/11. arquivo inexistente, URL expirada e HTTP 500 na origem: estado pr
   await waitState(t.trabalho_id, ['published']);
 });
 
-test('14. limite de geração atingido: autorização negada com próxima liberação; reserva, entrega e publicação não consomem', async () => {
+test('14. teto de infraestrutura (opcional) atingido: reserva negada com próxima liberação; entrega e publicação não consomem', async () => {
   pcfg.set({ limite_global: windowUsed() + 1 });
   const t = await autorizada();
   const t2 = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() });
-  assert.equal(t2.codigo_erro, 'limite_janela');
+  assert.equal(t2.codigo_erro, 'limite_infraestrutura');
   assert.ok(t2.proxima_autorizacao_disponivel);
   const e = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key() });
   assert.equal(e.status, 'ok');
@@ -470,7 +470,7 @@ test('modo manual, diagnóstico por componente e configuração validada', async
   const dg = await mcp('diagnosticar_producao_universal');
   for (const k of ['gateway_mcp', 'registro_fornecedores', 'fila_persistente', 'recebimento_universal', 'armazenamento_temporario', 'validacao_qualidade', 'worker', 'publicacao_transacional', 'recuperacao', 'monitoramento', 'limites']) assert.ok(dg.componentes[k], k);
   assert.equal(dg.componentes.worker.neste_processo, true);
-  const bad = await fetch(`${base}/api/v1/producao-fotos/v2/configuracao`, { method: 'PUT', headers: { authorization: `Bearer ${adminKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ limite_global: 0 }) });
+  const bad = await fetch(`${base}/api/v1/producao-fotos/v2/configuracao`, { method: 'PUT', headers: { authorization: `Bearer ${adminKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ limite_global: -1 }) });
   assert.equal(bad.status, 400);
   assert.equal(db.get().prepare("SELECT COUNT(*) n FROM recipes WHERE status = 'published'").get().n, 40, 'nenhuma receita real foi excluída ou alterada indevidamente');
 });

@@ -99,17 +99,25 @@ function markUnknown(d, op, actor, why) {
   db.tx(() => {
     const at = getAttempt(d, op.attempt_id);
     const job = getJob(d, op.job_id);
-    if (at && ['authorized', 'generating'].includes(at.state)) setAttempt(d, at.id, { state: 'unknown', error_code: 'resultado_desconhecido', rejection_reason: String(why).slice(0, 200) });
+    if (at && ['authorized', 'generating'].includes(at.state)) setAttempt(d, at.id, { state: 'unknown', error_code: 'resultado_desconhecido', rejection_reason: String(why).slice(0, 200), outcome: 'desconhecido' }); // continua contando até ser reconciliado
     if (job && ['generation_authorized', 'generating'].includes(job.state)) move(d, job, job.attempts >= I.maxAttempts() ? 'failed' : 'retry_wait', { actor, attempt: op.attempt_id, detail: `resultado desconhecido no fornecedor: ${why}`, set: { next_attempt_at: sql(I.backoffMs(job.attempts)), last_error: 'resultado_desconhecido' } });
   }, { immediate: true });
 }
-function markFailed(d, op, actor, code, why) {
+/**
+ * Falha da geração integrada. notStarted = o PRÓPRIO Chef comprovou que o pedido não saiu ou foi recusado na submissão
+ * (evidência verificada, não declaração): a capacidade volta conforme a política da integração. A falha conta só
+ * para o circuit breaker desta integração.
+ */
+function markFailed(d, op, actor, code, why, { notStarted = false } = {}) {
   db.tx(() => {
     const at = getAttempt(d, op.attempt_id);
+    if (at && ['authorized', 'generating'].includes(at.state)) {
+      setAttempt(d, at.id, { state: 'failed', error_code: code, rejection_reason: String(why).slice(0, 200), outcome: notStarted ? 'nao_iniciada' : 'falha' });
+      if (notStarted) require('./photopolicy').notStarted(d, getAttempt(d, at.id), { verificado: true, motivo: `${code}: ${why}`, actor });
+    }
     const job = getJob(d, op.job_id);
-    if (at && ['authorized', 'generating'].includes(at.state)) setAttempt(d, at.id, { state: 'failed', error_code: code, rejection_reason: String(why).slice(0, 200) });
     if (job && ['generation_authorized', 'generating'].includes(job.state)) move(d, job, job.attempts >= I.maxAttempts() ? 'failed' : 'retry_wait', { actor, attempt: op.attempt_id, detail: `${code}: ${why}`, set: { next_attempt_at: sql(I.backoffMs(job.attempts)), last_error: code } });
-    I.techFailure(d, code, actor);
+    I.techFailure(d, notStarted && !/nao_iniciad/i.test(code) ? `${code}_nao_iniciada` : code, actor, op.provider_id);
   }, { immediate: true });
 }
 
@@ -155,12 +163,15 @@ async function runGenerate(d, op, { finishOp, actor }) {
       try {
         res = await call(prov, prov.endpoint, { method: 'POST', body: { ...params, prompt, prompt_negativo, largura: prov.width, altura: prov.height, formato: 'png', referencia: at.id, ...(prov.supports_callback && base ? { callback_url: `${base}/api/v1/producao-fotos/fornecedores/${prov.id}/webhook` } : {}) } });
       } catch (e) {
-        if (e.permanent || e.sent === false) { markFailed(d, op, actor, e.code || 'falha_rede', e.message); return finishOp(d, op, 'failed', { code: e.code || 'falha_rede', message: e.message }); }
+        if (e.permanent || e.sent === false) { markFailed(d, op, actor, e.code || 'falha_rede', e.message, { notStarted: true }); return finishOp(d, op, 'failed', { code: e.code || 'falha_rede', message: e.message }); }
+        db.tx(() => setAttempt(d, at.id, { request_sent_at: sql() }));
         markUnknown(d, op, actor, `${e.code || 'falha_rede'}: ${e.message}`);
         return finishOp(d, op, 'failed', { code: 'generation_unknown', message: `${e.code}: ${e.message}` });
       }
+      db.tx(() => setAttempt(d, at.id, { request_sent_at: sql(), ...(res.status < 400 ? { started_at: sql() } : {}) }));
       if (res.status >= 500) { markUnknown(d, op, actor, `HTTP ${res.status}`); return finishOp(d, op, 'failed', { code: 'generation_unknown', message: `HTTP ${res.status} depois do envio` }); }
-      if (res.status >= 400 || !res.json) { markFailed(d, op, actor, `http_${res.status}`, `fornecedor recusou (HTTP ${res.status})`); return finishOp(d, op, 'failed', { code: `http_${res.status}`, message: 'fornecedor recusou o pedido' }); }
+      if (res.status >= 400) { markFailed(d, op, actor, `http_${res.status}`, `fornecedor recusou o pedido na submissão (HTTP ${res.status})`, { notStarted: true }); return finishOp(d, op, 'failed', { code: `http_${res.status}`, message: 'fornecedor recusou o pedido' }); }
+      if (!res.json) { markFailed(d, op, actor, `http_${res.status}`, `resposta sem JSON (HTTP ${res.status})`); return finishOp(d, op, 'failed', { code: `http_${res.status}`, message: 'fornecedor recusou o pedido' }); }
       const done = await handle(res.json);
       if (done !== null) return done;
       if (!res.json.id) { markUnknown(d, op, actor, 'resposta sem imagem e sem id'); return finishOp(d, op, 'failed', { code: 'generation_unknown', message: 'resposta sem imagem e sem identificador' }); }
@@ -198,7 +209,7 @@ function startIntegrated(ctx, a = {}) {
   const same = d.prepare("SELECT * FROM photo_operations WHERE kind = 'gerar' AND idempotency_key = ?").get(key);
   if (same) return { status: 'ok', idempotente: true, operacao_id: same.id, trabalho_id: same.job_id, tentativa_id: same.attempt_id };
   const t = engine.nextTask(ctx, { idempotency_key: `${key}:tarefa`, fornecedor: prov.id });
-  engine.authorize(ctx, { trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial, fornecedor: prov.id, idempotency_key: `${key}:auth` });
+  engine.authorize(ctx, { trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, fornecedor: prov.id, idempotency_key: `${key}:auth` });
   const id = I.newId('op');
   db.tx(() => {
     d.prepare("INSERT INTO photo_operations (id, kind, job_id, attempt_id, provider_id, state, idempotency_key, max_runs, requested_by, next_run_at, created_at, updated_at) VALUES (?, 'gerar', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)")
@@ -206,7 +217,7 @@ function startIntegrated(ctx, a = {}) {
     audit(d, { job: t.trabalho_id, attempt: t.tentativa_id, event: 'geracao.enfileirada', detail: `operação ${id} no fornecedor ${prov.id}`, actor: I.actorOf(ctx) });
   }, { immediate: true });
   engine.kick();
-  return { status: 'ok', operacao_id: id, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, codigo_receita: t.codigo_receita, fornecedor: prov.id, credencial: t.credencial, observacao: 'O worker envia o pedido, acompanha o resultado e guarda a imagem; depois ela aguarda avaliação (registrar_avaliacao_imagem).' };
+  return { status: 'ok', operacao_id: id, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, codigo_receita: t.codigo_receita, fornecedor: prov.id, observacao: 'O worker envia o pedido, acompanha o resultado e guarda a imagem; depois ela aguarda avaliação (registrar_avaliacao_imagem).' };
 }
 
 /** Webhook autenticado do fornecedor (HMAC + carimbo de tempo + proteção contra repetição). */

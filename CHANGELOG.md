@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12 — Universal Image Production Engine 2.1 (políticas por fornecedor)
+
+- **Fim das restrições globais de geração:** não existe mais cota global (5 em 6 h), pausa global automática após 3 falhas técnicas, intervalo global obrigatório nem autorização para receber imagem que já existe. O limite antigo virou a política **local e conservadora** do `chatgpt` (5 em 6 h, grupo `openai-chatgpt`).
+- **Política por fornecedor/conta** (`src/photopolicy.js`, migração `2026_12_photo_policies_v21`): cota opcional com grupo de cota, intervalo, concorrência, custo e orçamento, falhas para pausar, duração da pausa, recuperação (meio-aberto, automática, manual), contabilização (`liberar_verificada`, `conservadora`, `liberar_declarada`) e cliente obrigado a usar a política. Fornecedores iniciais: `chatgpt`, `chatgpt-agendado`, `mcp-externo` (sem cota), `manual`, `gerador-local`.
+- **Circuit breaker por integração** (CLOSED, OPEN, HALF_OPEN, DISABLED): a falha de um fornecedor nunca para os outros nem o recebimento/publicação. Falhas de publicação/banco viram alerta de infraestrutura, sem pausar a geração.
+- **Contabilização separada:** solicitação enviada, iniciada, não iniciada, recusada, desconhecida, recebida, publicada. A capacidade só volta com evidência verificada pelo Chef (ou declaração, se o administrador escolher); desconhecido nunca devolve. Histórico sempre preservado (`counts_quota`, `released_at`, `release_reason`, eventos `cota.liberada`/`cota.mantida`).
+- **Imagem já existente** (fluxo 3): `entregar_fotografia { codigo_receita, … }` recebe, valida e publica sem autorização de geração, inclusive com fornecedores pausados.
+- **Pausa de manutenção** (`pausar_producao_fotografica`) bloqueia só novas reservas/autorizações; o recebimento continua e a publicação espera na fila sem gastar execuções.
+- **Ferramentas MCP novas:** `listar_fornecedores_fotograficos`, `consultar_politica_fornecedor`, `configurar_politica_fornecedor`, `obter_status_fornecedor`, `pausar_fornecedor_fotografico`, `retomar_fornecedor_fotografico` (+ REST e OpenAPI). `registrar_resultado_geracao` aceita `solicitacao_enviada`, `iniciada`, `nao_iniciada`.
+- **Painel:** tabela "Fornecedores e políticas" (estado do circuito, pausa, cota local, contadores de 7 dias, última falha), pausar/retomar por fornecedor e formulário de política; "Proteções de infraestrutura" no lugar de "Limites".
+- **Testes:** `test/photopolicy.test.js` (aceitação A–H + rollback). Testes antigos ajustados ao novo código de erro (`limite_fornecedor`) e à ausência de pausa global.
+- **Rollback:** `node scripts/migrate.js down 2026_12_photo_policies_v21` com a imagem anterior (restaura o limite global da 2.0; nada é apagado).
+
 ## 2026-12 — Segurança e compatibilidade MCP 2.0 (bloqueio no ChatGPT)
 
 - **Causa:** `obter_proxima_tarefa_fotografica` devolvia uma `credencial` (segredo de alta entropia) que o modelo precisava repassar a `autorizar_geracao_fotografica`. A camada de segurança do ChatGPT bloqueia esse repasse de segredo entre ferramentas.

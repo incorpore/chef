@@ -469,7 +469,7 @@ test('limites: enviar imagens não contorna o limite de 5 gerações em 6 h; lim
     assert.equal((await concluirU(s, { fonte: { tipo: 'base64', dados: b64(await newImg()) } })).status, 'ok');
   }
   const sixth = await mcp('solicitar_proxima_fotografia', { idempotency_key: key() });
-  assert.equal(sixth.codigo_erro, 'limite_janela');
+  assert.equal(sixth.codigo_erro, 'limite_fornecedor');
   // com o limite atingido, nenhuma modalidade publica sem autorização
   const r = await receber(await newImg());
   const fake2 = await concluirU({ trabalho_id: 'pj_inexistente', tentativa_id: 'pa_x', token_autorizacao: 'x', codigo_receita: 'A', hash_conteudo: 'h', chave_idempotencia: 'kkkkkkkk' }, { arquivo_id: r.arquivo_id });

@@ -19,14 +19,15 @@
       $('[data-pp-pause]').hidden = !running;
       $('[data-pp-resume]').hidden = running;
       const pct = rep.progresso.percentual;
-      root.innerHTML = `<p><span class="chip-state ${running ? '' : 'off'}">${running ? 'Em funcionamento' : st.estado_controlador === 'paused' ? 'Pausada' : 'Pausa automática por falhas'}</span> ${st.motivo ? esc(st.motivo) : ''}</p>
+      root.innerHTML = `<p><span class="chip-state ${running ? '' : 'off'}">${running ? 'Em funcionamento' : st.estado_controlador === 'paused' ? 'Pausa de manutenção (todos os fornecedores)' : 'Pausa automática (versão anterior)'}</span> ${st.motivo ? esc(st.motivo) : ''}</p>
         ${st.alerta ? `<p class="hint">⚠️ ${esc(st.alerta)}</p>` : ''}
         <div class="bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.min(100, pct)}%"></i></div>
         <p><b>${st.receitas_com_fotografia}</b> de ${st.total_receitas} receitas com foto (${pct}%). Faltam ${st.receitas_pendentes}.</p>
         ${st.trabalhos_ativos.length ? `<p>Em andamento: <b>#${esc(st.trabalhos_ativos[0].recipe_code)}</b> ${esc(st.trabalhos_ativos[0].recipe_title)} — ${esc(label(st.trabalhos_ativos[0].state))} (reserva até ${esc(when(st.trabalhos_ativos[0].reserved_until))})</p>` : ''}`;
       $('[data-pp-stats]').innerHTML = [
-        [`${st.saldo_autorizacoes}`, 'Autorizações disponíveis (janela)'],
-        [st.saldo_autorizacoes ? 'agora' : when(st.proxima_autorizacao_disponivel), 'Próxima autorização'],
+        [`${st.saldo_autorizacoes ?? '∞'}`, 'ChatGPT: autorizações disponíveis'],
+        [st.saldo_autorizacoes !== 0 ? 'agora' : when(st.proxima_autorizacao_disponivel), 'ChatGPT: próxima autorização'],
+        [`${(st.fornecedores || []).filter((p) => p.disponivel_para_gerar).length}/${(st.fornecedores || []).filter((p) => p.ativo).length}`, 'Fornecedores disponíveis'],
         [rep.hoje, 'Fotos publicadas hoje'],
         [`${rep.taxa_sucesso}%`, 'Taxa de sucesso'],
         [rep.avaliacoes.aprovadas, 'Avaliações aprovadas'],
@@ -59,19 +60,33 @@
   const V2 = '/producao-fotos/v2';
   const UST = { queued: 'Na fila', reserved: 'Reservada', authorized: 'Autorizada', generating: 'Gerando', awaiting_upload: 'Aguardando arquivo', generation_unknown: 'Geração desconhecida', receiving: 'Recebendo', received: 'Recebida', awaiting_review: 'Aguardando avaliação', approved: 'Aprovada', rejected: 'Reprovada', processing: 'Processando', publishing: 'Publicando', published: 'Publicada', retry_wait: 'Nova tentativa', failed: 'Falhou', expired: 'Expirada', cancelled: 'Cancelada', manual_review: 'Revisão manual' };
   let pendingById = {};
+  let providersById = {};
+  const POLICY_NUM = ['limite_geracoes', 'janela_horas', 'intervalo_minimo_segundos', 'concorrencia', 'custo_centavos', 'orcamento_diario_centavos', 'orcamento_mensal_centavos', 'falhas_para_pausar', 'pausa_minutos'];
+  const POLICY_BOOL = ['ativo', 'cota_ativa', 'protecao_falhas'];
   async function loadEngine() {
     if (!$('[data-pe-stats]')) return;
     try {
-      const [pend, ops, provs, conf, diag] = await Promise.all([api(`${V2}/pendentes`, { method: 'POST', body: { limite: 60 } }), api(`${V2}/operacoes?limite=30`), api(`${V2}/fornecedores`), api(`${V2}/configuracao`), api(`${V2}/diagnostico`)]);
+      const [pend, ops, provs, conf, diag] = await Promise.all([api(`${V2}/pendentes`, { method: 'POST', body: { limite: 60 } }), api(`${V2}/operacoes?limite=30`), api(`${V2}/fornecedores-status`), api(`${V2}/configuracao`), api(`${V2}/diagnostico`)]);
       const g = pend.grupos;
-      $('[data-pe-stats]').innerHTML = [[g.aguardando_arquivo, 'Aguardando arquivo'], [g.aguardando_avaliacao, 'Aguardando avaliação'], [g.processando + g.publicando, 'Processando / publicando'], [g.aguardando_geracao, 'Gerações autorizadas'], [g.nova_tentativa, 'Nova tentativa'], [g.revisao, 'Revisão / falhas'], [diag.componentes.limites.saldo, 'Autorizações disponíveis'], [diag.componentes.limites.saldo ? 'agora' : when(diag.componentes.limites.proxima_autorizacao_disponivel), 'Próxima liberação']]
+      $('[data-pe-stats]').innerHTML = [[g.aguardando_arquivo, 'Aguardando arquivo'], [g.aguardando_avaliacao, 'Aguardando avaliação'], [g.processando + g.publicando, 'Processando / publicando'], [g.aguardando_geracao, 'Gerações autorizadas'], [g.nova_tentativa, 'Nova tentativa'], [g.revisao, 'Revisão / falhas'], [diag.componentes.registro_fornecedores.disponiveis_para_gerar, 'Fornecedores disponíveis'], [provs.itens.reduce((a, p) => a + (p.contadores_7_dias.publicadas || 0), 0), 'Publicadas (7 dias)']]
         .map(([b, s2]) => `<div class="stat"><b>${esc(String(b ?? 0))}</b><span>${esc(s2)}</span></div>`).join('');
       const w = diag.componentes.worker;
       $('[data-pe-worker]').innerHTML = `Worker: <b>${w.neste_processo ? 'ativo' : 'parado'}</b> · último sinal há ${w.ultimo_heartbeat_segundos ?? '—'} s · ${w.processadas} operação(ões) processada(s)${w.leases_vencidos ? ` · ⚠️ ${w.leases_vencidos} lease(s) vencido(s)` : ''}${w.ultimo_erro ? ` · último erro: ${esc(w.ultimo_erro)}` : ''}<br><small>${esc(diag.proxima_acao_recomendada || '')}</small>`;
       $('[data-pe-pending]').innerHTML = pend.itens.map((j) => `<tr><td><b>#${esc(j.codigo_receita)}</b> ${esc(j.titulo)}<br><small>${esc(j.fornecedor || '')}</small></td><td>${esc(UST[j.estado] || j.estado)} <small>(${j.progresso}%)</small></td><td><small>${j.arquivo?.recebido ? `arquivo ${esc(j.arquivo.sha256.slice(0, 10))}…` : 'sem arquivo'}${j.avaliacao ? `<br>${esc(j.avaliacao.resultado)} ${j.avaliacao.nota_total}` : ''}</small></td><td><small>${j.operacao ? `${esc(j.operacao.tipo)}: ${esc(j.operacao.estado)}` : '—'}</small></td><td><small>${esc(j.proxima_acao)}</small>${j.estado === 'awaiting_review' && j.arquivo?.recebido ? `<br><button class="btn btn-ghost btn-sm" data-pe-review-open="${esc(j.trabalho_id)}">Ver e avaliar</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nada pendente</td></tr>';
       pendingById = Object.fromEntries(pend.itens.map((j) => [j.trabalho_id, j]));
       $('[data-pe-ops]').innerHTML = ops.items.map((o) => `<tr><td><small>${esc(o.id)}</small><br>${esc(o.kind)}</td><td>#${esc(o.recipe_code || '')} ${esc(o.recipe_title || '')}</td><td>${esc(o.state)}</td><td>${o.runs}</td><td><small>${esc(o.error_code || '')} ${esc(o.error_message || '')}</small></td><td><small>${esc(when(o.created_at))}</small></td></tr>`).join('') || '<tr><td colspan="6" class="empty">Nenhuma operação ainda</td></tr>';
-      $('[data-pe-providers]').innerHTML = provs.itens.map((p) => `<tr><td><b>${esc(p.id)}</b><br><small>${esc(p.nome)}</small></td><td>${esc(p.tipo)} / ${esc(p.modo)}${p.integracao_direta ? ' <small>(integração direta)</small>' : ''}</td><td>${p.ativo ? 'ativo' : 'desativado'}${p.pago ? `<br><small>pago — ${p.pago_autorizado_por ? 'autorizado' : 'NÃO autorizado'}</small>` : ''}</td><td><small>${p.limite_janela ? `${p.limite_janela} em ${p.janela_horas} h` : 'só o global'}${p.custo_centavos ? ` · ${p.custo_centavos}¢/geração` : ''}</small></td><td><small>${p.credencial_env ? `${esc(p.credencial_env)}: ${p.credencial_configurada ? 'definida' : 'NÃO definida'}` : '—'}</small></td></tr>`).join('');
+      providersById = Object.fromEntries(provs.itens.map((p) => [p.id, p]));
+      const CIR = { CLOSED: 'normal', OPEN: 'em pausa preventiva', HALF_OPEN: 'tentativa de teste', DISABLED: 'proteção desligada' };
+      $('[data-pe-providers]').innerHTML = provs.itens.map((p) => {
+        const pol = p.politica; const c = p.contadores_7_dias;
+        const sit = !p.ativo ? 'desativado' : p.pausa_administrativa ? `pausado pelo administrador${p.pausa_administrativa.motivo ? `: ${esc(p.pausa_administrativa.motivo)}` : ''}${p.pausa_administrativa.ate ? ` (até ${esc(when(p.pausa_administrativa.ate))})` : ''}` : `${esc(p.circuito.estado)} — ${esc(CIR[p.circuito.estado] || '')}${p.circuito.ate ? ` até ${esc(when(p.circuito.ate))}` : ''}`;
+        const cota = p.cota.ativa === false ? 'sem cota artificial' : `${p.cota.usadas}/${p.cota.limite} em ${p.cota.janela_horas} h${p.cota.grupo ? ` (grupo ${esc(p.cota.grupo)})` : ''}`;
+        return `<tr><td><b>${esc(p.id)}</b><br><small>${esc(p.nome)} · ${esc(pol.modalidade)}${p.credencial_configurada === false ? ' · ⚠️ credencial não definida' : ''}</small></td>
+          <td>${p.disponivel_para_gerar ? '✅ ' : '⛔ '}${sit}${p.ultima_falha ? `<br><small>última falha: ${esc(p.ultima_falha.codigo)} (${esc(p.ultima_falha.tipo)}) ${esc(when(p.ultima_falha.quando))} · ${p.circuito.falhas_seguidas} seguida(s)</small>` : ''}</td>
+          <td><small>${cota}${pol.intervalo_minimo_segundos ? ` · intervalo ${pol.intervalo_minimo_segundos} s` : ''}${pol.concorrencia ? ` · concorrência ${pol.concorrencia}` : ''}<br>${pol.protecao_falhas ? `pausa ${pol.pausa_minutos} min após ${pol.falhas_para_pausar} falhas (${esc(pol.recuperacao.replace('_', ' '))})` : 'sem pausa por falhas'} · ${esc(pol.contabilizacao.replaceAll('_', ' '))}</small></td>
+          <td><small>${c.autorizacoes} autorizações · ${c.geracoes_efetivas} geradas · ${c.falhas} falhas (${c.nao_iniciadas} não iniciadas, ${c.liberadas} liberadas) · ${c.resultado_desconhecido} desconhecidas · ${c.imagens_recebidas} recebidas · ${c.publicadas} publicadas${c.custo_conhecido_centavos ? ` · ${c.custo_conhecido_centavos}¢` : ''}${c.tempo_medio_segundos != null ? ` · ${Math.round(c.tempo_medio_segundos / 60)} min em média` : ''}</small></td>
+          <td>${p.pausa_administrativa || p.circuito.estado === 'OPEN' || p.circuito.estado === 'HALF_OPEN' ? `<button class="btn btn-ghost btn-sm" data-pe-prov-resume="${esc(p.id)}">Retomar</button>` : `<button class="btn btn-ghost btn-sm" data-pe-prov-pause="${esc(p.id)}">Pausar</button>`} <button class="btn btn-ghost btn-sm" data-pe-prov-edit="${esc(p.id)}">Política</button></td></tr>`;
+      }).join('');
       const form = $('[data-pe-settings]');
       if (!form.dataset.ready) {
         form.dataset.ready = '1';
@@ -90,6 +105,14 @@
         const r = await api(`${V2}/avaliacao`, { method: 'POST', body: { ...ids, avaliador: 'independente', arquivo_sha256: f.arquivo_sha256.value, notas, nota_total: Object.values(notas).reduce((a, n) => a + n, 0), fidelidade_confirmada: f.fidelidade_confirmada.checked, rejeicoes_obrigatorias: rejeicoes, justificativa: f.justificativa.value, idempotency_key: `painel-aval-${ids.tentativa_id}` } });
         if (r.estado === 'approved') { await api(`${V2}/publicar`, { method: 'POST', body: { ...ids, idempotency_key: `painel-pub-${ids.tentativa_id}` } }); toast('Aprovada: o worker vai publicar'); } else toast(`Avaliação registrada: ${UST[r.estado] || r.estado}`);
         f.hidden = true; f.reset(); return loadEngine();
+      }
+      if (f.matches('[data-pe-policy]')) {
+        e.preventDefault();
+        const body = { grupo_cota: f.grupo_cota.value.trim(), recuperacao: f.recuperacao.value, contabilizacao: f.contabilizacao.value, cliente_identificado_por: f.cliente_identificado_por.value.trim() };
+        for (const k of POLICY_NUM) body[k] = Number(f[k].value || 0);
+        for (const k of POLICY_BOOL) body[k] = f[k].checked;
+        const r = await api(`${V2}/fornecedores/${encodeURIComponent(f.id.value)}/politica`, { method: 'PUT', body });
+        toast(`Política salva (${Object.keys(r.alteracoes).length} alteração(ões))`); f.hidden = true; return loadEngine();
       }
       if (f.matches('[data-pe-settings]')) {
         e.preventDefault();
@@ -127,6 +150,32 @@
     const src = `/api/v1/producao-fotos/tentativas/${encodeURIComponent(j.tentativa_id)}/original`;
     $('[data-pe-review-img]').src = src; $('[data-pe-review-link]').href = src;
     f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  document.addEventListener('click', async (e) => {
+    const pause = e.target.closest('[data-pe-prov-pause]');
+    const resume = e.target.closest('[data-pe-prov-resume]');
+    const edit = e.target.closest('[data-pe-prov-edit]');
+    const f = $('[data-pe-policy]');
+    if (e.target.closest('[data-pe-policy-cancel]')) { f.hidden = true; return; }
+    try {
+      if (pause) {
+        const motivo = prompt(`Pausar SÓ o fornecedor ${pause.dataset.peProvPause}? Os demais e o recebimento de imagens continuam. Motivo (opcional):`, '');
+        if (motivo === null) return;
+        await api(`${V2}/fornecedores/${encodeURIComponent(pause.dataset.peProvPause)}/pausar`, { method: 'POST', body: { motivo } }); toast('Fornecedor pausado'); return loadEngine();
+      }
+      if (resume) { await api(`${V2}/fornecedores/${encodeURIComponent(resume.dataset.peProvResume)}/retomar`, { method: 'POST' }); toast('Fornecedor retomado'); return loadEngine(); }
+      if (edit) {
+        const p = providersById[edit.dataset.peProvEdit];
+        if (!p) return;
+        const pol = p.politica;
+        f.hidden = false; f.id.value = p.id;
+        $('[data-pe-policy-title]').textContent = `Política de ${p.id} — ${p.nome}`;
+        for (const k of POLICY_NUM) f[k].value = pol[k] ?? 0;
+        for (const k of POLICY_BOOL) f[k].checked = !!pol[k];
+        f.grupo_cota.value = pol.grupo_cota || ''; f.recuperacao.value = pol.recuperacao; f.contabilizacao.value = pol.contabilizacao; f.cliente_identificado_por.value = pol.cliente_identificado_por || '';
+        f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    } catch (err) { toast(err.message); }
   });
   document.addEventListener('click', async (e) => {
     if (!e.target.closest('[data-pe-reconcile]')) return;

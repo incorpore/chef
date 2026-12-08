@@ -20,7 +20,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const KEY = execFileSync('node', ['--disable-warning=ExperimentalWarning', '-e', `
   const db=require('./src/db'); db.open(); const auth=require('./src/auth'); const r=require('./src/recipes');
   const u=auth.createUser({email:'e2e@exemplo.com',password:'Pw-'+require('crypto').randomBytes(8).toString('hex'),name:'E2E',role:'admin'});
-  for (const [c,t] of [['EEA001','Smoothie de morango'],['EEA002','Bolo de cenoura'],['EEA003','Pão de queijo'],['EEA004','Arroz doce'],['EEA005','Pudim de leite'],['EEA006','Feijoada']]) r.create({title:t,code:c,ingredients:'1 xícara de algo\\n2 ovos',steps:'Misture.\\nSirva.',status:'published'},u);
+  for (const [c,t] of [['EEA001','Smoothie de morango'],['EEA002','Bolo de cenoura'],['EEA003','Pão de queijo'],['EEA004','Arroz doce'],['EEA005','Pudim de leite'],['EEA006','Feijoada'],['EEA007','Torta de limão'],['EEA008','Escondidinho'],['EEA009','Quindim'],['EEA010','Moqueca'],['EEA011','Cuscuz paulista'],['EEA012','Brigadeiro']]) r.create({title:t,code:c,ingredients:'1 xícara de algo\\n2 ovos',steps:'Misture.\\nSirva.',status:'published'},u);
   process.stdout.write(auth.createApiKey(u,'e2e').key); db.close();`], { cwd: ROOT, env }).toString();
 
 let srv;
@@ -122,15 +122,28 @@ try {
   const dupl = q("SELECT recipe_code, COUNT(*) n FROM photo_jobs WHERE state='completed' GROUP BY recipe_code HAVING n > 1");
   ok('nenhuma publicação duplicada', !dupl.length);
   const auths = q('SELECT COUNT(*) n FROM photo_generation_attempts')[0].n;
-  ok('autorizações contadas = 5 (= limite da janela)', auths === 5, `(${auths})`);
+  ok('5 autorizações até aqui (mcp-externo)', auths === 5, `(${auths})`);
   const pubops = q("SELECT COUNT(*) n FROM photo_operations WHERE kind='publicar' AND state='done'")[0].n;
   ok('uma operação de publicação concluída por receita', pubops === 5, `(${pubops})`);
   const webps = fs.readdirSync(env.UPLOADS_DIR).filter((f) => f.endsWith('.webp')).length;
   log(`  arquivos WebP em uploads: ${webps}`);
+  // 2.1: sem cota global — o agente genérico (mcp-externo) não tem cota artificial; o ChatGPT tem a política local 5/6 h
   const t6 = await R('POST', 'v2/tarefa', { idempotency_key: 'n8n-execucao-0002' });
   const a6 = t6.trabalho_id ? await R('POST', 'v2/autorizar', { trabalho_id: t6.trabalho_id, tentativa_id: t6.tentativa_id, idempotency_key: 'n8n-autoriza-0002' }) : t6;
-  ok('6ª autorização na janela de 6 h é recusada', a6.status !== 'ok' && /limite/.test(a6.codigo_erro || ''), JSON.stringify({ tarefa: t6.status, autorizar: a6.status, codigo: a6.codigo_erro, proxima: a6.proxima_autorizacao_disponivel || null }).slice(0, 200));
-  ok('contagem continua 5 após a recusa', q('SELECT COUNT(*) n FROM photo_generation_attempts')[0].n === 5);
+  ok('6ª autorização na janela de 6 h num fornecedor SEM cota (mcp-externo) é aceita', a6.status === 'ok' && a6.cota === 'sem cota artificial', JSON.stringify({ codigo: a6.codigo_erro || null, cota: a6.cota }).slice(0, 200));
+  let chatOk = 0;
+  for (let i = 0; i < 5; i++) {
+    const t = await R('POST', 'v2/tarefa', { fornecedor: 'chatgpt', idempotency_key: `chat-tarefa-000${i}` });
+    const a = t.trabalho_id ? await R('POST', 'v2/autorizar', { trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, idempotency_key: `chat-autoriza-000${i}` }) : t;
+    if (a.status === 'ok') chatOk++;
+  }
+  ok('política chatgpt: 5 autorizações na janela', chatOk === 5, `(${chatOk})`);
+  const t7 = await R('POST', 'v2/tarefa', { fornecedor: 'chatgpt', idempotency_key: 'chat-tarefa-0099' });
+  ok('política chatgpt: a 6ª é recusada (cota local), com a próxima disponível', t7.codigo_erro === 'limite_fornecedor' && !!t7.proxima_autorizacao_disponivel, JSON.stringify({ codigo: t7.codigo_erro, proxima: t7.proxima_autorizacao_disponivel || null }).slice(0, 200));
+  const st = await R('GET', 'v2/fornecedores-status');
+  const sc = Object.fromEntries(st.itens.map((p) => [p.id, p]));
+  ok('a cota do chatgpt não afetou o mcp-externo (isolamento)', sc.chatgpt.cota.usadas === 5 && sc['mcp-externo'].disponivel_para_gerar === true && sc['mcp-externo'].cota.ativa === false);
+  ok('contagem total = 11 após a recusa (nenhuma autorização criada na recusa)', q('SELECT COUNT(*) n FROM photo_generation_attempts')[0].n === 11);
   // 8) sem vazamento de segredo nos logs
   const logs = srv.out + q("SELECT COALESCE(group_concat(detail, ' '), '') t FROM photo_audit_logs")[0].t;
   ok('chave de API fora dos logs', !logs.includes(KEY));

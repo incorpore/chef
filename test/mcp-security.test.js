@@ -80,7 +80,7 @@ async function waitState(jobId, states, ms = 15000) {
 
 test.before(async () => {
   db.open(path.join(tmp, 'sec.db'));
-  pcfg.set({ limite_global: 5, janela_horas: 6, concorrencia: 10, worker_intervalo_ms: 200, worker_lease_segundos: 30, intervalo_minimo_segundos: 0 });
+  pcfg.set({ limite_global: 0, janela_horas: 6, concorrencia: 10, worker_intervalo_ms: 200, worker_lease_segundos: 30, intervalo_minimo_segundos: 0 });
   prod._test.now = () => Date.now() + offset;
   server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
@@ -211,7 +211,7 @@ test('recuperação: autorização vence sem arquivo → o dono entrega a MESMA 
   advance(6 * 60 + 1); // janela de 6 h livre para o teste de limite
 });
 
-test('limite: no máximo 5 autorizações na janela móvel; a sexta é negada com a próxima disponível', async () => {
+test('limite: cliente identificado como ChatGPT (chave "chatgpt") segue a política local 5/6 h mesmo sem informar fornecedor; a sexta é negada com a próxima disponível', async () => {
   const before = windowUsed();
   for (let i = 0; i < 5; i++) {
     const t = await tarefa();
@@ -220,7 +220,11 @@ test('limite: no máximo 5 autorizações na janela móvel; a sexta é negada co
   }
   assert.equal(windowUsed(), before + 5);
   const sixth = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() });
-  assert.equal(sixth.codigo_erro, 'limite_janela');
+  assert.equal(sixth.codigo_erro, 'limite_fornecedor');
+  assert.match(sixth.erro, /chatgpt/);
+  // trocar o fornecedor não contorna a política do cliente identificado
+  const other = await mcp('obter_proxima_tarefa_fotografica', { fornecedor: 'mcp-externo', idempotency_key: key() });
+  assert.equal(other.codigo_erro, 'fornecedor_incompativel');
   assert.ok(sixth.proxima_autorizacao_disponivel);
   assert.equal(windowUsed(), before + 5);
 });
