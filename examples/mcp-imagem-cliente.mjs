@@ -96,7 +96,7 @@ async function main() {
   if (job && out.arquivo_id) {
     const j = JSON.parse(readFileSync(job, 'utf8'));
     const r = await tool('concluir_fotografia_universal', {
-      trabalho_id: j.trabalho_id, tentativa_id: j.tentativa_id, token_autorizacao: j.token_autorizacao || j.credencial_retomada,
+      trabalho_id: j.trabalho_id, tentativa_id: j.tentativa_id, // sem credencial: o servidor reconhece a chave de API (dono do trabalho)
       codigo_receita: j.codigo_receita, hash_conteudo: j.hash_conteudo, idempotency_key: j.chave_idempotencia, arquivo_id: out.arquivo_id, ...j.avaliacao,
       cliente: { cliente: 'exemplo-node' },
     });

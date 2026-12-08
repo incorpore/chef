@@ -84,7 +84,7 @@ const TOOLS = [
   ['ver_midia_da_receita', 'public', 'Ver fotos e vídeo da receita', 'Capa, galeria (numerada), vídeo e fotos dos passos de uma receita.',
     obj(ref, ['ref']), RO, async (a, call) => mediaSummary(await getRecipe(call, a.ref))],
   ['definir_capa', 'user', 'Definir/substituir capa', 'Coloca (ou troca) a foto de capa da receita. Pode informar crédito da foto.',
-    obj({ ...ref, ...media('da foto'), credito: str('Crédito (ex.: "Foto: Ana Lima")'), credito_url: str('Link do crédito (https://)') }, ['ref']), W({ openWorldHint: true }),
+    obj({ ...ref, ...media('da foto'), credito: str('Crédito (ex.: "Foto: Ana Lima")'), credito_url: str('Link do crédito (https://)') }, ['ref']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => mediaSummary(await patch(call, a.ref, { cover: await resolveMedia(call, a), cover_credit: a.credito || '', cover_credit_url: a.credito_url || '' }))],
   ['remover_capa', 'user', 'Remover capa', 'Tira a foto de capa (a receita volta a usar a capa ilustrada automática).',
     obj(ref, ['ref']), DEL, async (a, call) => mediaSummary(await patch(call, a.ref, { cover: '', cover_credit: '', cover_credit_url: '' }))],
@@ -98,7 +98,7 @@ const TOOLS = [
       return mediaSummary(await patch(call, a.ref, { images: list }));
     }],
   ['substituir_foto_galeria', 'user', 'Substituir foto da galeria', 'Troca a foto número N da galeria (e/ou a legenda).',
-    obj({ ...ref, numero: int('Número da foto na galeria (veja ver_midia_da_receita)', { minimum: 1 }), ...media('da nova foto'), legenda: str('Nova legenda (opcional)') }, ['ref', 'numero']), W({ openWorldHint: true }),
+    obj({ ...ref, numero: int('Número da foto na galeria (veja ver_midia_da_receita)', { minimum: 1 }), ...media('da nova foto'), legenda: str('Nova legenda (opcional)') }, ['ref', 'numero']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => {
       const r = await getRecipe(call, a.ref);
       const list = r.images.map((i) => ({ url: i.url, caption: i.caption }));
@@ -116,12 +116,12 @@ const TOOLS = [
       return mediaSummary(await patch(call, a.ref, { images: list }));
     }],
   ['definir_video', 'user', 'Definir/substituir vídeo', 'Coloca o vídeo da receita: link do YouTube, Vimeo, TikTok ou Instagram (incorporado), link de arquivo MP4/WebM (baixado para o site) ou base64.',
-    obj({ ...ref, ...media('do vídeo') }, ['ref']), W({ openWorldHint: true }),
+    obj({ ...ref, ...media('do vídeo') }, ['ref']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => mediaSummary(await patch(call, a.ref, { video: await resolveMedia(call, a, { video: true }) }))],
   ['remover_video', 'user', 'Remover vídeo', 'Tira o vídeo da receita.', obj(ref, ['ref']), DEL,
     async (a, call) => mediaSummary(await patch(call, a.ref, { video: '' }))],
   ['definir_foto_do_passo', 'user', 'Foto de um passo', 'Coloca (ou troca) a foto de um passo do modo de preparo.',
-    obj({ ...ref, passo: int('Número do passo (1 = primeiro)', { minimum: 1 }), ...media('da foto') }, ['ref', 'passo']), W({ openWorldHint: true }),
+    obj({ ...ref, passo: int('Número do passo (1 = primeiro)', { minimum: 1 }), ...media('da foto') }, ['ref', 'passo']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => {
       const r = await getRecipe(call, a.ref);
       const steps = stepsBody(r);
@@ -144,7 +144,7 @@ const TOOLS = [
       return { busca_em_ingles: r.query, fotos: r.items.map((p, n) => ({ n: n + 1, banco: p.provider, autor: p.author, descricao: p.alt, combina: p.score >= 2, miniatura: p.thumb, foto: p })) };
     }],
   ['usar_foto_gratis', 'user', 'Usar foto grátis como capa', 'Usa uma foto de buscar_fotos_gratis como capa da receita, com o crédito do fotógrafo (Unsplash fica no servidor deles, como exigem as regras).',
-    obj({ ...ref, foto: { type: 'object', description: 'O objeto "foto" devolvido por buscar_fotos_gratis' } }, ['ref', 'foto']), W({ openWorldHint: true }),
+    obj({ ...ref, foto: { type: 'object', description: 'O objeto "foto" devolvido por buscar_fotos_gratis' } }, ['ref', 'foto']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => {
       const d = await call('POST', '/fotos/baixar', { photo: a.foto });
       return mediaSummary(await patch(call, a.ref, { cover: d.url, cover_credit: d.credit, cover_credit_url: d.creditUrl }));
@@ -165,7 +165,7 @@ const TOOLS = [
     obj({ nome: str('Nome'), icone: str('Emoji (opcional)'), descricao: str('Texto da página da categoria (bom para o Google)'), posicao: int('Ordem no menu') }, ['nome']), W({ idempotentHint: false }),
     (a, call) => call('POST', '/categories', { name: a.nome, icon: a.icone, description: a.descricao, position: a.posicao })],
   ['atualizar_categoria', 'admin', 'Atualizar categoria', 'Muda nome, ícone, descrição ou ordem de uma categoria.',
-    obj({ id: int('ID da categoria (veja listar_categorias)'), nome: str('Nome'), icone: str('Emoji'), descricao: str('Descrição'), posicao: int('Ordem') }, ['id']), W(),
+    obj({ id: int('ID da categoria (veja listar_categorias)'), nome: str('Nome'), icone: str('Emoji'), descricao: str('Descrição'), posicao: int('Ordem') }, ['id']), W({ destructiveHint: true }),
     (a, call) => call('PUT', `/categories/${a.id}`, JSON.parse(JSON.stringify({ name: a.nome, icon: a.icone, description: a.descricao, position: a.posicao })))],
   ['excluir_categoria', 'admin', 'Excluir categoria', 'Apaga uma categoria (as receitas ficam sem categoria). Confirme antes.', obj({ id: int('ID da categoria') }, ['id']), DEL,
     (a, call) => call('DELETE', `/categories/${a.id}`)],
@@ -177,7 +177,7 @@ const TOOLS = [
       .filter((p) => (!a.loja || p.store === a.loja) && (!a.q || p.title.toLowerCase().includes(String(a.q).toLowerCase())))
       .slice(0, 100).map((p) => ({ id: p.id, titulo: p.title, loja: p.store, preco: p.price, utensilio: p.utensil || undefined, cozinha: p.category === 'cozinha' || undefined, ativo: !!p.active, cliques: p.clicks, erro_atualizacao: p.refresh_error || undefined }))],
   ['atualizar_produto', 'admin', 'Atualizar produto', 'Muda título, preço, selo, utensílio, palavras-chave, imagem ou ativa/desativa um produto.',
-    obj({ id: int('ID do produto'), titulo: str('Título'), preco: str('Preço (texto, ex.: R$ 89,90)'), selo: str('Selo'), utensilio: str('Utensílio (ex.: liquidificador, forma:25)'), palavras_chave: str('Palavras dos ingredientes, separadas por vírgula'), imagem: str('URL da imagem (https://)'), ativo: { type: 'boolean', description: 'Ativo no site' }, cozinha: { type: 'boolean', description: 'Mostrar na vitrine geral de cozinha' } }, ['id']), W(),
+    obj({ id: int('ID do produto'), titulo: str('Título'), preco: str('Preço (texto, ex.: R$ 89,90)'), selo: str('Selo'), utensilio: str('Utensílio (ex.: liquidificador, forma:25)'), palavras_chave: str('Palavras dos ingredientes, separadas por vírgula'), imagem: str('URL da imagem (https://)'), ativo: { type: 'boolean', description: 'Ativo no site' }, cozinha: { type: 'boolean', description: 'Mostrar na vitrine geral de cozinha' } }, ['id']), W({ destructiveHint: true }),
     async (a, call) => {
       const cur = await call('GET', `/products/${a.id}`);
       const body = JSON.parse(JSON.stringify({ ...cur, title: a.titulo, price: a.preco, badge: a.selo, utensil: a.utensilio, keywords: a.palavras_chave, image: a.imagem, active: a.ativo, category: a.cozinha === undefined ? undefined : a.cozinha ? 'cozinha' : '' }));
@@ -185,7 +185,7 @@ const TOOLS = [
       const p = await call('PUT', `/products/${a.id}`, body);
       return { id: p.id, titulo: p.title, preco: p.price, ativo: !!p.active, utensilio: p.utensil };
     }],
-  ['atualizar_preco_produto', 'admin', 'Atualizar preço agora', 'Busca agora preço, estoque e link do produto na loja.', obj({ id: int('ID do produto') }, ['id']), W({ openWorldHint: true }),
+  ['atualizar_preco_produto', 'admin', 'Atualizar preço agora', 'Busca agora preço, estoque e link do produto na loja.', obj({ id: int('ID do produto') }, ['id']), W({ openWorldHint: true, destructiveHint: true }),
     async (a, call) => { const p = await call('POST', `/products/${a.id}/refresh`); return { id: p.id, titulo: p.title, preco: p.price, disponivel: !!p.available, erro: p.refresh_error || undefined }; }],
   ['excluir_produto', 'admin', 'Excluir produto', 'Apaga um produto de afiliado.', obj({ id: int('ID do produto') }, ['id']), DEL,
     (a, call) => call('DELETE', `/products/${a.id}`)],
@@ -194,10 +194,10 @@ const TOOLS = [
   ['ver_configuracoes', 'admin', 'Ver configurações', 'Configurações do site (nome, cores, textos, IDs de medição, afiliados, automações).', obj({}), RO,
     (a, call) => call('GET', '/settings')],
   ['alterar_configuracoes', 'admin', 'Alterar configurações', 'Altera configurações do site. Envie só as chaves que mudam (veja ver_configuracoes para os nomes). Os formatos são validados.',
-    obj({ valores: { type: 'object', description: 'Ex.: {"tagline": "Receitas de verdade", "productRefreshHours": 12}' } }, ['valores']), W(),
+    obj({ valores: { type: 'object', description: 'Ex.: {"tagline": "Receitas de verdade", "productRefreshHours": 12}' } }, ['valores']), W({ destructiveHint: true }),
     async (a, call) => { const s = await call('PUT', '/settings', a.valores || {}); return Object.fromEntries(Object.keys(a.valores || {}).map((k) => [k, s[k]])); }],
   ['seo_automatico', 'admin', 'SEO automático', 'Vê o histórico, simula ou aplica o ajuste automático de título/descrição SEO pelas oportunidades do Google.',
-    obj({ acao: str('ver (padrão), simular ou aplicar', { enum: ['ver', 'simular', 'aplicar'] }) }), { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    obj({ acao: str('ver (padrão), simular ou aplicar', { enum: ['ver', 'simular', 'aplicar'] }) }), { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     async (a, call) => {
       if (!a.acao || a.acao === 'ver') { const s = await call('GET', '/seo/auto'); return { ligado: s.enabled, ultima_rodada: s.lastRun, alteracoes: s.items.slice(0, 20).map((c) => ({ id: c.id, receita: c.recipe_title, busca: c.query, antes: c.old_title, depois: c.new_title, desfeita: !!c.reverted })) }; }
       const r = await call('POST', '/seo/auto/run', { dryRun: a.acao === 'simular' });

@@ -37,14 +37,14 @@ async function tool(name, args) {
   if (out.status === 'negado') throw new Error(`${name}: ${out.erro} (${out.codigo_erro || out.codigo_http})`);
   return out;
 }
-const ids = (t) => ({ trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial });
+const ids = (t) => ({ trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id }); // sem credencial: o acesso vem da chave de API (dono do trabalho)
 
 async function tarefa() {
   const caps = await tool('descobrir_capacidades_fotograficas', {});
   console.log(`Chef ${caps.versao}: limite ${caps.limites_producao.limite_global} em ${caps.limites_producao.janela_horas} h, concorrência ${caps.limites_producao.concorrencia}`);
   const t = await tool('obter_proxima_tarefa_fotografica', { idempotency_key: `tarefa-${Date.now()}`, fornecedor: 'mcp-externo' });
   const a = await tool('autorizar_geracao_fotografica', { ...ids(t), idempotency_key: `autorizar-${t.tentativa_id}` });
-  writeFileSync(STATE, JSON.stringify({ ...t, autorizacao: a }, null, 2), { mode: 0o600 }); // contém a credencial: arquivo só seu
+  writeFileSync(STATE, JSON.stringify({ ...t, autorizacao: a }, null, 2), { mode: 0o600 }); // só ids e dados da receita (nenhum segredo); mantido privado por cuidado
   console.log(`Receita #${t.codigo_receita} — ${t.titulo}\nAutorizada até ${a.prazo}. Gere UMA imagem com:\n\n${t.prompt_geracao}\n\nEvite: ${t.prompt_negativo}\n\n(dados em ${STATE})`);
 }
 

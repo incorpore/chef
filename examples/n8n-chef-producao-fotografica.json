@@ -60,7 +60,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'autorizar_geracao_fotografica', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, credencial: $('Obter tarefa').item.json.result.structuredContent.credencial, idempotency_key: 'n8n-auth-' + $execution.id } } }) }}",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'autorizar_geracao_fotografica', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, idempotency_key: 'n8n-auth-' + $execution.id } } }) }}",
         "options": {}
       },
       "name": "Autorizar geração",
@@ -103,7 +103,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'entregar_fotografia', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, credencial: $('Obter tarefa').item.json.result.structuredContent.credencial, fonte: { tipo: 'url', url: $json.url_imagem }, avaliacao: $json.avaliacao, idempotency_key: 'n8n-entrega-' + $execution.id, cliente: { cliente: 'n8n' } } } }) }}",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'entregar_fotografia', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, fonte: { tipo: 'url', url: $json.url_imagem }, avaliacao: $json.avaliacao, idempotency_key: 'n8n-entrega-' + $execution.id, cliente: { cliente: 'n8n' } } } }) }}",
         "options": {}
       },
       "name": "Entregar fotografia",

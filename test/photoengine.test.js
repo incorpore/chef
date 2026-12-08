@@ -31,7 +31,7 @@ const pcfg = require('../src/photoconfig');
 const { createApp } = require('../src/app');
 
 const DBFILE = path.join(tmp, 'chef-engine.db');
-let server; let fake; let base; let F; let adminKey; let adminId;
+let server; let fake; let base; let F; let adminKey; let adminId; let admin2Key;
 let id = 0; let offset = 0; let seed = 100;
 const R = {};
 const provHits = { auth: [], polls: 0 };
@@ -49,8 +49,8 @@ const b64 = (buf) => ({ tipo: 'base64', mime_type: 'image/png', dados: buf.toStr
 const ids = (t) => ({ trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial });
 
 /** Cliente MCP genérico: JSON-RPC puro (sem extensões de fornecedor). */
-async function mcp(name, args = {}) {
-  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}`, 'user-agent': 'cliente-mcp-generico/1.0' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
+async function mcp(name, args = {}, k = adminKey) {
+  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${k}`, 'user-agent': 'cliente-mcp-generico/1.0' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
   const body = await res.json();
   if (body.error) return { status: 'negado', erro: body.error.message };
   return body.result.structuredContent || { status: body.result.isError ? 'negado' : 'ok', erro: body.result.content?.[0]?.text };
@@ -114,6 +114,7 @@ test.before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
   adminKey = auth.createApiKey(adminId, 'agente').key;
+  admin2Key = auth.createApiKey(auth.createUser({ email: 'adm2@exemplo.com', name: 'Adm2', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' }), 'avaliador').key;
   const pratos = ['Bolo de cenoura', 'Pudim de leite', 'Feijoada', 'Lasanha', 'Brigadeiro', 'Coxinha', 'Quindim', 'Moqueca', 'Escondidinho', 'Pão de queijo', 'Torta de limão', 'Arroz doce', 'Canjica', 'Cuscuz', 'Vatapá', 'Baião de dois', 'Tutu de feijão', 'Pamonha', 'Curau', 'Bobó de camarão', 'Galinhada', 'Arroz carreteiro', 'Paçoca', 'Cocada', 'Mungunzá', 'Acarajé', 'Tapioca', 'Bolinho de chuva', 'Rabanada', 'Sagu', 'Strogonoff', 'Picadinho', 'Farofa', 'Caldo verde', 'Bolo de fubá', 'Manjar', 'Pavê', 'Mousse de maracujá', 'Empadão', 'Torta de frango'];
   pratos.forEach((t, i) => {
     R[t] = recipes.create({ title: t, ingredients: `ingrediente ${i} de ${t.toLowerCase()}\nsal\nágua ${i}`, steps: `Prepare ${t.toLowerCase()} com cuidado.\nSirva.`, status: 'published' }, adminId);
@@ -145,7 +146,8 @@ test('fluxo universal completo (cliente genérico, Base64): reserva não consome
   const t = await tarefa();
   assert.equal(t.autorizado, false);
   assert.ok(t.prompt_geracao.includes(t.titulo) && t.prompt_negativo.includes('texto'));
-  assert.ok(t.credencial && t.hash_conteudo && t.chave_idempotencia && t.prazo_reserva && t.descricao_fotografica);
+  assert.ok(t.hash_conteudo && t.chave_idempotencia && t.prazo_reserva && t.descricao_fotografica);
+  assert.equal(t.credencial, undefined, 'nenhuma credencial é devolvida ao modelo');
   assert.equal(windowUsed(), before, 'reservar não conta no limite');
   const a = await mcp('autorizar_geracao_fotografica', { ...ids(t), idempotency_key: key() });
   assert.equal(a.autorizado, true);
@@ -350,9 +352,10 @@ test('15/16. imagem incompatível é reprovada e nunca publicada; sem avaliaçã
   assert.ok(pend.itens.some((x) => x.trabalho_id === u.trabalho_id));
   const wrong = await mcp('registrar_avaliacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id, arquivo_sha256: shaHex(Buffer.from('outra')), ...AV_OK, idempotency_key: key() });
   assert.equal(wrong.codigo_erro, 'hash_divergente');
-  const rv = await mcp('registrar_avaliacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id, arquivo_sha256: shaHex(img), ...AV_OK, idempotency_key: key() });
+  // avaliador independente = OUTRO administrador autenticado (sem credencial nenhuma); ele pode publicar o que aprovou
+  const rv = await mcp('registrar_avaliacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id, arquivo_sha256: shaHex(img), ...AV_OK, idempotency_key: key() }, admin2Key);
   assert.equal(rv.avaliador, 'independente');
-  const pub = await mcp('solicitar_publicacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id });
+  const pub = await mcp('solicitar_publicacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id }, admin2Key);
   assert.match(pub.operacao_id, /^op_/);
   await waitState(u.trabalho_id, ['published']);
 });

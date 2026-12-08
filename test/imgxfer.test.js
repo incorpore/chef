@@ -456,7 +456,8 @@ test('concorrência entre clientes: ChatGPT (arquivo), Claude (fragmentos) e n8n
   await fresh();
   const s3 = await mcp('solicitar_proxima_fotografia', { idempotency_key: key() });
   const own = await receber(await newImg());
-  assert.equal((await concluirU(s3, { arquivo_id: own.arquivo_id }, otherAdminKey)).codigo_erro, 'arquivo_inexistente');
+  // o trabalho é de quem o reservou: outro administrador é barrado antes mesmo de o arquivo ser procurado
+  assert.equal((await concluirU(s3, { arquivo_id: own.arquivo_id }, otherAdminKey)).codigo_erro, 'trabalho_de_outro_usuario');
   assert.equal((await concluirU(s3, { arquivo_id: own.arquivo_id })).status, 'ok');
 });
 

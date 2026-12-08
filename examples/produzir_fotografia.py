@@ -34,13 +34,13 @@ def tool(name, args):
 
 
 def ids(t):
-    return {"trabalho_id": t["trabalho_id"], "tentativa_id": t["tentativa_id"], "credencial": t["credencial"]}
+    return {"trabalho_id": t["trabalho_id"], "tentativa_id": t["tentativa_id"]}  # sem credencial: o acesso vem da chave de API
 
 
 def tarefa():
     t = tool("obter_proxima_tarefa_fotografica", {"idempotency_key": f"tarefa-{int(time.time())}"})
     a = tool("autorizar_geracao_fotografica", {**ids(t), "idempotency_key": f"autorizar-{t['tentativa_id']}"})
-    fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # contém a credencial
+    fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # só ids (nenhum segredo); mantido privado por cuidado
     with os.fdopen(fd, "w") as f:
         json.dump({**t, "autorizacao": a}, f, ensure_ascii=False, indent=2)
     print(f"#{t['codigo_receita']} {t['titulo']} — autorizada até {a['prazo']}\n\n{t['prompt_geracao']}\n\nEvite: {t['prompt_negativo']}")

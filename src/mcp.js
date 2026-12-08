@@ -77,7 +77,7 @@ const TOOLS = [
     async (a, call) => brief(await call('POST', '/recipes', { status: 'draft', ...a }), true)],
   ['atualizar_receita', 'user', 'Atualizar receita',
     'Altera só os campos enviados de uma receita (inclusive publicar/despublicar com status). Autores só alteram as próprias receitas.',
-    obj({ ref: str('ID, código ou slug'), ...recipeFields }, ['ref']), { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    obj({ ref: str('ID, código ou slug'), ...recipeFields }, ['ref']), { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     async ({ ref, ...rest }, call) => brief(await call('PATCH', `/recipes/${encodeURIComponent(ref)}`, rest), true)],
   ['excluir_receita', 'user', 'Excluir receita',
     'Exclui uma receita definitivamente. Confirme com a pessoa antes de usar.',
@@ -96,7 +96,7 @@ const TOOLS = [
     async (a, call) => (await call('GET', `/comments?status=${a.status || 'pending'}`)).items.slice(0, 50)],
   ['moderar_comentario', 'user', 'Moderar comentário', 'Aprova, volta para pendente ou marca um comentário como spam.',
     obj({ id: int('ID do comentário'), status: str('approved, pending ou spam', { enum: ['approved', 'pending', 'spam'] }) }, ['id', 'status']),
-    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, (a, call) => call('PATCH', `/comments/${a.id}`, { status: a.status })],
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }, (a, call) => call('PATCH', `/comments/${a.id}`, { status: a.status })],
   ['estatisticas', 'user', 'Estatísticas do site', 'Receitas, visualizações, "cozinhei", comentários pendentes e mais (autor: só as suas).',
     obj({}), RO, (a, call) => call('GET', '/stats')],
 

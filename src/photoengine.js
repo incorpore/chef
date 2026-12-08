@@ -36,7 +36,8 @@ const KINDS = ['mcp_externo', 'http_generico', 'openai', 'google', 'comfyui', 'l
 const INTEGRATED_KINDS = ['http_generico']; // integração direta implementada e testada; os demais entram pelo modo externo (agente MCP)
 const NEGATIVE = 'texto, letras, números, logotipo, marca-d\'água, moldura, colagem, montagem, tela dividida, vários quadros, vários pratos, pessoas, mãos, rostos, ilustração, desenho, pintura, 3D, cartoon, objetos fundidos, talheres deformados, textura plástica, ingredientes que não estão na receita';
 
-const credOf = (a) => str(a.credencial ?? a.token_autorizacao, 'credencial', { max: 200 });
+/** Credencial antiga, opcional (clientes anteriores): se vier, é conferida; nunca é exigida nem devolvida. */
+const credOf = (a) => { const t = a.credencial ?? a.token_autorizacao; return t === undefined || t === null || t === '' ? undefined : str(t, 'credencial', { max: 200 }); };
 const lastAttempt = (d, jobId) => d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(jobId);
 const liveOp = (d, jobId, kind = null) => d.prepare(`SELECT * FROM photo_operations WHERE job_id = ? AND state IN (${LIVE_OPS.map(() => '?').join(',')})${kind ? ' AND kind = ?' : ''} ORDER BY created_at DESC LIMIT 1`).get(jobId, ...LIVE_OPS, ...(kind ? [kind] : []));
 const lastOp = (d, jobId) => d.prepare('SELECT * FROM photo_operations WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(jobId);
@@ -160,10 +161,10 @@ function capabilities(baseUrl = '') {
       compatibilidade: ['solicitar_proxima_fotografia', 'concluir_fotografia', 'concluir_fotografia_universal (fluxo anterior do ChatGPT, preservado)'],
     },
     exemplos: {
-      entregar_por_base64: { trabalho_id: 'pj_…', tentativa_id: 'pa_…', credencial: '…', fonte: { tipo: 'base64', mime_type: 'image/png', dados: 'iVBORw0KGgo…' }, avaliacao: { notas: { fidelidade: 29, realismo: 24, texturas: 14, aparencia_apetitosa: 10, iluminacao: 10, composicao: 5, ausencia_artefatos: 5 }, nota_total: 97, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto, ingredientes compatíveis, luz natural, sem texto.' }, idempotency_key: 'entrega-pj-0001' },
+      entregar_por_base64: { trabalho_id: 'pj_…', tentativa_id: 'pa_…', fonte: { tipo: 'base64', mime_type: 'image/png', dados: 'iVBORw0KGgo…' }, avaliacao: { notas: { fidelidade: 29, realismo: 24, texturas: 14, aparencia_apetitosa: 10, iluminacao: 10, composicao: 5, ausencia_artefatos: 5 }, nota_total: 97, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto, ingredientes compatíveis, luz natural, sem texto.' }, idempotency_key: 'entrega-pj-0001' },
       entregar_por_fragmentos: 'iniciar_transferencia_imagem (com trabalho_id/tentativa_id) → enviar_fragmento_imagem … → finalizar_transferencia_imagem → entregar_fotografia { arquivo_id: "img_…" }',
     },
-    autenticacao: 'Authorization: Bearer <chave de API do Chef ou token OAuth>. Produção fotográfica: administrador.',
+    autenticacao: 'Authorization: Bearer <chave de API do Chef ou token OAuth>. Produção fotográfica: administrador. Não existe credencial por trabalho: trabalho_id e tentativa_id são só identificadores; o servidor confere quem você é (dono do trabalho), o estado, a validade e o limite.',
     endpoint_mcp: `${baseUrl}/mcp`,
     documentacao: `${baseUrl}/api/docs#mcp`,
     limitacoes: [
@@ -214,6 +215,8 @@ function usableProvider(d, id, { integrated = false } = {}) {
 function nextTask(ctx, a = {}) {
   const key = I.needKey(a.idempotency_key);
   const actor = I.actorOf(ctx);
+  const uid = I.userIdOf(ctx);
+  if (!uid) throw err(401, 'nao_autenticado', 'Operação de produção fotográfica exige usuário autenticado (OAuth, chave de API ou sessão).');
   I.recover();
   const d = db.get();
   const prev = idemGet(d, 'v2.tarefa', key);
@@ -243,11 +246,11 @@ function nextTask(ctx, a = {}) {
       audit(d, { job: job.id, event: 'fila.criado', to: 'pending', detail: `#${rec.code} prioridade ${pick.priority}`, actor });
       job = getJob(d, job.id);
     }
-    const token = crypto.randomBytes(32).toString('base64url');
+    const token = crypto.randomBytes(32).toString('base64url'); // segredo interno (coluna única); nunca é devolvido ao cliente
     const attemptId = newId('pa');
     const until = sql(conf.reserva_minutos * 60e3);
     const hash = I.contentHash(rec.id);
-    move(d, job, 'reserved', { actor, detail: `reserva sem autorização (${prov.id})`, set: { worker_id: actor, reservation_token_hash: sha(token), reserved_until: until, heartbeat_at: sql(), content_hash: hash, priority: pick.priority, recipe_title: rec.title, idempotency_key: key, next_attempt_id: attemptId, provider_id: prov.id } });
+    move(d, job, 'reserved', { actor, detail: `reserva sem autorização (${prov.id})`, set: { worker_id: actor, owner_user_id: uid, reservation_token_hash: sha(token), reserved_until: until, heartbeat_at: sql(), content_hash: hash, priority: pick.priority, recipe_title: rec.title, idempotency_key: key, next_attempt_id: attemptId, provider_id: prov.id } });
     const { prompt, prompt_negativo } = buildPrompt(rec);
     const out = {
       status: 'ok',
@@ -262,14 +265,13 @@ function nextTask(ctx, a = {}) {
       prompt_negativo,
       restricoes: I.RESTRICTIONS,
       hash_conteudo: hash,
-      credencial: token,
       prazo_reserva: iso(until),
       fornecedor: prov.id,
       modalidades_envio: ['base64', 'url', 'fragmentos', 'http', 'arquivo_id', 'openai'],
       chave_idempotencia: `pub_${attemptId}`,
       estado: 'reserved',
       autorizado: false,
-      proximo_passo: 'Chame autorizar_geracao_fotografica ANTES de gerar. A reserva não consome o limite; só a autorização conta.',
+      proximo_passo: 'Chame autorizar_geracao_fotografica (trabalho_id + tentativa_id) ANTES de gerar. A reserva não consome o limite; só a autorização conta. Não há credencial: o servidor reconhece você pela autenticação.',
     };
     idemSet(d, 'v2.tarefa', key, out);
     return out;
@@ -285,7 +287,6 @@ function authorize(ctx, a = {}) {
   if (prev) return prev;
   const jid = str(a.trabalho_id, 'trabalho_id', { max: 60 });
   const aid = str(a.tentativa_id, 'tentativa_id', { max: 60 });
-  const token = credOf(a);
   I.recover();
   return db.tx(() => {
     const again = idemGet(d, 'v2.autorizar', key);
@@ -294,15 +295,16 @@ function authorize(ctx, a = {}) {
     if (!job) throw err(404, 'trabalho_inexistente', 'Trabalho não encontrado');
     const existing = getAttempt(d, aid);
     if (existing) { // nunca uma segunda autorização para a mesma tentativa
-      if (existing.job_id !== job.id || !I.sameHash(sha(token), existing.auth_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida para esta tentativa');
+      if (existing.job_id !== job.id) throw err(404, 'tentativa_inexistente', 'A tentativa não pertence a este trabalho');
+      I.access(d, ctx, job, existing, a);
       const out = { status: 'ok', idempotente: true, autorizado: true, trabalho_id: job.id, tentativa_id: aid, estado_tentativa: existing.state, observacao: 'Esta tentativa já estava autorizada; nenhuma autorização nova foi criada.' };
       idemSet(d, 'v2.autorizar', key, out);
       return out;
     }
-    if (!job.reservation_token_hash || !I.sameHash(sha(token), job.reservation_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida (ou a reserva foi reemitida)');
     if (job.state !== 'reserved') throw err(409, 'estado_invalido', `O trabalho está em "${job.state}"; só reservas podem ser autorizadas`);
     if (job.next_attempt_id !== aid) throw err(409, 'tentativa_divergente', 'tentativa_id não é a emitida para esta reserva');
     if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; peça outra tarefa (nenhuma geração foi autorizada)');
+    I.access(d, ctx, job, null, a); // só quem reservou autoriza (identidade, não segredo)
     const c = I.controller(d);
     if (c.state !== 'running') throw err(423, c.state === 'paused' ? 'producao_pausada' : 'pausa_por_falhas', 'Produção pausada; nenhuma geração foi autorizada');
     if (job.attempts >= I.maxAttempts()) throw err(409, 'tentativas_esgotadas', `A receita já teve ${job.attempts} tentativas (máximo ${I.maxAttempts()})`);
@@ -312,12 +314,12 @@ function authorize(ctx, a = {}) {
       move(d, job, 'retry_wait', { actor, detail: 'receita alterada antes da autorização', set: { next_attempt_at: sql(), last_error: 'receita_alterada', next_attempt_id: '' } });
       return { fail: err(409, 'receita_alterada', 'A receita foi alterada depois da reserva; peça outra tarefa (nada foi autorizado)') };
     }
-    d.prepare('INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, cost_cents, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(aid, job.id, job.recipe_code, job.reservation_token_hash, sql(), 'authorized', a.origem === 'manual' ? 'manual' : 'auto', `pub_${aid}`, prov.id, prov.cost_cents || 0, sql());
+    d.prepare('INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, cost_cents, owner_user_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(aid, job.id, job.recipe_code, job.reservation_token_hash, sql(), 'authorized', a.origem === 'manual' ? 'manual' : 'auto', `pub_${aid}`, prov.id, prov.cost_cents || 0, getJob(d, job.id).owner_user_id ?? I.userIdOf(ctx), sql());
     const until = sql(cfg().autorizacao_minutos * 60e3);
     move(d, job, 'generation_authorized', { actor, attempt: aid, set: { attempts: job.attempts + 1, reserved_until: until, provider_id: prov.id }, detail: `autorização ${prov.id} (${w.usadas + 1}/${w.limite} na janela)` });
     audit(d, { job: job.id, attempt: aid, event: 'autorizacao', detail: `v2 ${prov.id}; expira ${until} UTC`, actor });
-    const out = { status: 'ok', autorizado: true, trabalho_id: job.id, tentativa_id: aid, fornecedor: prov.id, prazo: iso(until), saldo_restante: w.saldo - 1, estado: 'authorized', uma_geracao: true, proximo_passo: 'Gere UMA imagem e entregue com entregar_fotografia (mesma credencial). Se a conversa cair, a entrega pode ser feita depois, por qualquer cliente, sem nova geração.' };
+    const out = { status: 'ok', autorizado: true, trabalho_id: job.id, tentativa_id: aid, fornecedor: prov.id, prazo: iso(until), saldo_restante: w.saldo - 1, estado: 'authorized', uma_geracao: true, proximo_passo: 'Gere UMA imagem e entregue com entregar_fotografia (trabalho_id + tentativa_id). Se a conversa cair, a entrega pode ser feita depois, por qualquer cliente autenticado com a mesma conta, sem nova geração.' };
     idemSet(d, 'v2.autorizar', key, out);
     return out;
   }, { immediate: true });
@@ -361,13 +363,9 @@ async function attachFile(ctx, a, { job, at, actor }) {
   return { arquivo_id: got.ref || null, sha256: got.file.sha256, formato: got.file.mime, largura: got.file.width, altura: got.file.height, tamanho_bytes: got.file.size ?? got.file.buffer.length, modalidade: got.source, estado: 'received' };
 }
 
-/** Trabalho + tentativa a partir dos ids e da credencial (ou do token antigo). */
-function locate(d, a, { needCred = true } = {}) {
-  const job = getJob(d, str(a.trabalho_id, 'trabalho_id', { max: 60 }));
-  const at = getAttempt(d, str(a.tentativa_id, 'tentativa_id', { max: 60 }));
-  if (!job || !at || at.job_id !== job.id) throw err(404, 'tentativa_inexistente', 'Trabalho ou tentativa não encontrados (ou a tentativa não pertence a este trabalho)');
-  if (needCred && !I.sameHash(sha(credOf(a)), at.auth_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida para esta tentativa');
-  return { job, at };
+/** Trabalho + tentativa pelos ids; o acesso vem da identidade autenticada (photoprod.access), não de segredo. */
+function locate(d, a, ctx, mode = 'dono') {
+  return I.checkToken(d, a, ctx, mode);
 }
 
 // ------------------------------------------------------------------ 4. avaliação vinculada ao hash
@@ -379,13 +377,14 @@ function reviewImage(ctx, a = {}) {
   if (prev) return prev;
   const fileSha = str(a.arquivo_sha256, 'arquivo_sha256', { max: 64 }).toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(fileSha)) throw err(400, 'sha256_invalido', 'arquivo_sha256: SHA-256 (64 hex) do arquivo avaliado');
-  const independent = !a.credencial && !a.token_autorizacao;
   const v = I.validateReview(a);
   if (a.resultado && !['aprovada', 'rejeitada'].includes(a.resultado)) throw err(400, 'resultado_invalido', 'resultado deve ser "aprovada" ou "rejeitada"');
   if (a.resultado === 'aprovada' && !v.can) throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${v.why}. Registre como "rejeitada".`);
   const resultado = a.resultado || (v.can ? 'aprovada' : 'rejeitada');
   return db.tx(() => {
-    const { job, at } = locate(d, a, { needCred: !independent });
+    const { job, at, isOwner } = locate(d, a, ctx, 'avaliador');
+    // Quem gerou avalia como "agente gerador"; outro usuário (ou o painel, que declara avaliador independente) fica registrado como independente
+    const independent = !isOwner || a.avaliador === 'independente';
     if (!at.file_sha256 || !I.hasOriginal(at)) throw err(409, 'arquivo_nao_recebido', 'Nenhum arquivo confirmado no servidor para esta tentativa. Entregue a imagem antes de avaliar (o servidor não aceita avaliação de imagem que não recebeu).');
     if (!I.sameHash(fileSha, at.file_sha256)) throw err(409, 'hash_divergente', 'arquivo_sha256 não é o do arquivo recebido para esta tentativa: a avaliação precisa ser do arquivo exato');
     const old = d.prepare('SELECT * FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
@@ -404,7 +403,7 @@ function requestPublish(ctx, a = {}) {
   const actor = I.actorOf(ctx);
   const d = db.get();
   const out = db.tx(() => {
-    const { job, at } = locate(d, a, { needCred: !!(a.credencial || a.token_autorizacao) });
+    const { job, at } = locate(d, a, ctx, 'publicador');
     const opKey = a.idempotency_key ? I.needKey(a.idempotency_key) : at.publish_key;
     const same = d.prepare("SELECT * FROM photo_operations WHERE kind = 'publicar' AND idempotency_key = ?").get(opKey);
     if (same) return { op: same, idem: true };
@@ -443,7 +442,7 @@ async function deliver(ctx, a = {}) {
       if (a.autorizar_se_necessario !== true) throw err(409, 'autorizacao_necessaria', 'Esta reserva ainda não tem autorização de geração. Chame autorizar_geracao_fotografica (ou repita com autorizar_se_necessario: true se a imagem JÁ foi gerada — a geração é contabilizada no limite).');
       authorizeOrThrow(ctx, { trabalho_id: a.trabalho_id, tentativa_id: a.tentativa_id, credencial: credOf(a), idempotency_key: `${key}:auth` });
     }
-    return locate(d, a);
+    return db.tx(() => locate(d, a, ctx), { immediate: true });
   })();
   if (at.state === 'published') return { status: 'ok', idempotente: true, estado: 'published', capa: at.cover_url };
   if (I.controller(d).state === 'paused') throw err(423, 'producao_pausada', 'Produção pausada pelo administrador; nada foi recebido');
@@ -530,7 +529,8 @@ function listPending(ctx, a = {}) {
 }
 
 // ------------------------------------------------------------------ 8. worker
-const worker = { id: `w_${process.pid}_${crypto.randomBytes(3).toString('hex')}`, timer: null, running: false, startedAt: null, ticks: 0, lastTick: null };
+const worker = { id: `w_${process.pid}_${crypto.randomBytes(3).toString('hex')}`, timer: null, running: false, startedAt: null, ticks: 0, lastTick: null, lastRecover: 0 };
+const RECOVER_EVERY_MS = 60e3; // recuperação periódica (reservas vencidas etc.): as ferramentas de leitura não gravam nada
 const _test = { crashOn: null }; // testes: simula queda do processo no meio de uma operação
 function beat(d, extra = {}) {
   try {
@@ -635,6 +635,10 @@ async function tick() {
     worker.ticks++;
     worker.lastTick = Date.now();
     beat(d);
+    if (Date.now() - worker.lastRecover >= RECOVER_EVERY_MS) {
+      worker.lastRecover = Date.now();
+      try { I.recover({ actor: `worker ${worker.id}` }); } catch (e) { beat(d, { last_error: `recuperação: ${String(e.message).slice(0, 150)}` }); }
+    }
     for (let i = 0; i < 5; i++) {
       const op = claim(d);
       if (!op) break;
@@ -812,8 +816,8 @@ async function manualAttach(ctx, a = {}) {
     }
     const token = crypto.randomBytes(32).toString('base64url');
     const aid = newId('pa');
-    move(d, job, 'reserved', { actor, detail: 'modo manual (administrador)', set: { reservation_token_hash: sha(token), reserved_until: sql(cfg().autorizacao_minutos * 60e3), content_hash: I.contentHash(r.id), next_attempt_id: aid, provider_id: 'manual', worker_id: actor } });
-    d.prepare("INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, updated_at) VALUES (?, ?, ?, ?, ?, 'authorized', 'manual', ?, 'manual', ?)").run(aid, job.id, r.code, sha(token), sql(), `pub_${aid}`, sql());
+    move(d, job, 'reserved', { actor, detail: 'modo manual (administrador)', set: { reservation_token_hash: sha(token), reserved_until: sql(cfg().autorizacao_minutos * 60e3), content_hash: I.contentHash(r.id), next_attempt_id: aid, provider_id: 'manual', worker_id: actor, owner_user_id: I.userIdOf(ctx) } });
+    d.prepare("INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, owner_user_id, updated_at) VALUES (?, ?, ?, ?, ?, 'authorized', 'manual', ?, 'manual', ?, ?)").run(aid, job.id, r.code, sha(token), sql(), `pub_${aid}`, I.userIdOf(ctx), sql());
     move(d, job, 'generation_authorized', { actor, attempt: aid, detail: 'foto anexada pelo administrador (não é geração; não conta no limite)' });
     return { job: getJob(d, job.id), token, aid };
   }, { immediate: true });
@@ -826,7 +830,7 @@ async function receiveAndLink(ctx, a = {}) {
   if (!a.trabalho_id) return r;
   if (ctx?.user?.role !== 'admin') throw err(403, 'somente_admin', 'Vincular a um trabalho fotográfico exige administrador');
   const d = db.get();
-  const { job, at } = locate(d, a);
+  const { job, at } = db.tx(() => locate(d, a, ctx), { immediate: true });
   const linked = await attachFile(ctx, { arquivo_id: r.arquivo_id, cliente: a.cliente }, { job, at, actor: I.actorOf(ctx) });
   return { ...r, vinculado: { trabalho_id: job.id, tentativa_id: at.id, estado: universalState(d, getJob(d, job.id)), sha256: linked.sha256 }, proximo_passo: 'registrar_avaliacao_imagem com arquivo_sha256 = sha256' };
 }

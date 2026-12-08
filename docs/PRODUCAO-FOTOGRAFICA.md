@@ -42,16 +42,16 @@ Regras:
 ## 3. Fluxo pelo MCP (modo externo)
 
 1. `descobrir_capacidades_fotograficas`
-2. `obter_proxima_tarefa_fotografica { idempotency_key }` → `trabalho_id`, `tentativa_id`, `credencial`, prompt, prompt negativo,
+2. `obter_proxima_tarefa_fotografica { idempotency_key }` → `trabalho_id`, `tentativa_id`, prompt, prompt negativo,
    hash do conteúdo, prazo (15 min), modalidades. **Não consome limite.**
-3. `autorizar_geracao_fotografica { trabalho_id, tentativa_id, credencial, idempotency_key }` → **conta 1 no limite**.
+3. `autorizar_geracao_fotografica { trabalho_id, tentativa_id, idempotency_key }` → **conta 1 no limite**.
    Repetir (mesma ou outra chave) nunca cria segunda autorização para a mesma tentativa.
 4. Gere **uma** imagem no seu gerador.
-5. `entregar_fotografia { trabalho_id, tentativa_id, credencial, fonte | arquivo_id | arquivo, avaliacao, idempotency_key }`
+5. `entregar_fotografia { trabalho_id, tentativa_id, fonte | arquivo_id | arquivo, avaliacao, idempotency_key }`
    → devolve na hora `estado` e `operacao_id`. O worker publica sozinho.
 6. `consultar_trabalho_fotografico { trabalho_id | operacao_id | codigo_receita }` quando quiser.
 
-Fluxo em etapas (equivalente): `receber_imagem_universal` (com `trabalho_id`/`tentativa_id`/`credencial` para vincular) →
+Fluxo em etapas (equivalente): `receber_imagem_universal` (com `trabalho_id`/`tentativa_id` para vincular) →
 `registrar_avaliacao_imagem { arquivo_sha256, … }` → `solicitar_publicacao_imagem`.
 
 Arquivos grandes: `iniciar_transferencia_imagem` (com `trabalho_id`) → `enviar_fragmento_imagem` (≤ 128 KiB, qualquer
@@ -59,7 +59,7 @@ ordem, repetir é seguro) → `consultar_transferencia_imagem` (retomada) → `f
 
 ### Se a conversa parar no meio
 
-A credencial não depende da sessão MCP. Qualquer cliente pode continuar:
+O trabalho não depende da sessão MCP. Qualquer cliente autenticado **com a mesma conta** pode continuar:
 `listar_trabalhos_pendentes { estado: "aguardando_arquivo" }` → `entregar_fotografia` com a **mesma** imagem.
 Se a autorização venceu (45 min), o trabalho aparece como `generation_unknown`; a entrega ainda é aceita, sem nova
 autorização, até o fim do prazo de recuperação (24 h). Depois disso a tentativa vira `arquivo_irrecuperavel`: o
@@ -70,9 +70,29 @@ diagnóstico deixa de sugerir recuperar uma imagem cuja existência nunca foi co
 Notas: fidelidade 0–30, realismo 0–25, texturas 0–15, aparência apetitosa 0–10, iluminação 0–10, composição 0–5,
 ausência de artefatos 0–5. Aprovação: total ≥ 95, `fidelidade_confirmada: true` e nenhuma rejeição obrigatória (prato
 incorreto, ingredientes incompatíveis, montagem, colagem, imagem repetida, texto indesejado, artefatos evidentes).
-A avaliação vale para o SHA-256 exato do arquivo recebido. Sem credencial, fica registrada como **avaliador independente**
-(outro agente autorizado). Sem avaliação, a imagem espera: o worker nunca inventa uma. É um julgamento qualitativo,
+A avaliação vale para o SHA-256 exato do arquivo recebido. Feita pelo dono do trabalho, fica registrada como **agente gerador**; feita por outro
+administrador autenticado (ou com `avaliador: "independente"`, como no Painel), como **avaliador independente**. Sem avaliação, a imagem espera: o worker nunca inventa uma. É um julgamento qualitativo,
 não uma garantia objetiva de realismo.
+
+### Autorização: identidade, não segredo
+
+Nenhuma ferramenta devolve credencial, token ou segredo ao modelo, e nenhuma exige um. `trabalho_id` e `tentativa_id`
+são só identificadores. Em cada chamada o servidor confere:
+
+- o **usuário autenticado** (OAuth, chave de API ou sessão) e o papel de administrador;
+- a **propriedade**: o trabalho e a tentativa pertencem a quem os reservou/autorizou (`owner_user_id`). Outro usuário
+  recebe `trabalho_de_outro_usuario` (403). Exceções: avaliação independente por outro administrador e publicação pelo
+  administrador que registrou a aprovação;
+- o **estado**, a **validade** (reserva 15 min, autorização 45 min, recuperação 24 h), o **limite** (5 em 6 h) e a
+  **idempotência** (`idempotency_key`; nunca duas autorizações para a mesma tentativa).
+
+Sem identidade: `nao_autenticado` (401, com `WWW-Authenticate` apontando os metadados OAuth). Clientes antigos que ainda
+enviam `credencial`/`token_autorizacao` continuam funcionando: o campo é opcional e, se vier, precisa conferir.
+Motivo da mudança: o ChatGPT bloqueou `autorizar_geracao_fotografica` quando o modelo precisava repassar a credencial
+recebida de outra ferramenta (comportamento esperado de uma camada de segurança contra vazamento de segredos).
+
+As ferramentas marcadas `readOnlyHint` não gravam nada (a recuperação de reservas vencidas roda no worker, a cada
+minuto, e nas operações de escrita). Ferramentas que sobrescrevem ou removem dados são `destructiveHint`.
 
 ## 4. Ferramentas MCP
 

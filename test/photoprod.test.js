@@ -36,6 +36,7 @@ let base;
 let F;
 let adminKey;
 let authorKey;
+let admin2Key;
 let id = 0;
 let offset = 0;
 const R = {};
@@ -90,6 +91,7 @@ test.before(async () => {
   await startServer();
   const adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
   adminKey = auth.createApiKey(adminId, 'c').key;
+  admin2Key = auth.createApiKey(auth.createUser({ email: 'adm2@exemplo.com', name: 'Adm2', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' }), 'c').key;
   authorKey = auth.createApiKey(auth.createUser({ email: 'aut@exemplo.com', name: 'Aut', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'author' }), 'c').key;
   const mk = (k, title, ing, views, extra = {}) => {
     R[k] = recipes.create({ title, ingredients: ing, steps: `Prepare ${title.toLowerCase()} com cuidado.\nSirva em seguida.`, status: 'published', ...extra }, adminId);
@@ -130,7 +132,7 @@ test('duas solicitações simultâneas: só uma recebe autorização; a mais pop
   S1 = ok[0];
   assert.equal(S1.codigo_receita, R.a.code, 'a capa existente e a duplicata (fubá) foram puladas');
   assert.equal(db.get().prepare('SELECT state, last_error FROM photo_jobs WHERE recipe_id = ?').get(R.fubaDup.id).state, 'skipped');
-  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'token_autorizacao', 'trabalho_id'].sort());
+  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'trabalho_id'].sort(), 'nenhum segredo (token/credencial) é devolvido ao modelo');
   assert.ok(S1.ingredientes.length && S1.modo_de_preparo.length && S1.restricoes.some((r) => /colagens/.test(r)));
   assert.equal((await mcp('obter_status_producao_fotografica', {})).tentativas_ultimas_6h, 1, 'a solicitação negada não conta');
 });
@@ -169,7 +171,11 @@ test('agente com comandos errados: token reutilizado/errado, aprovação incoere
   assert.equal((await gerada(s, 'p2')).estado, 'generated');
   const reuse = await gerada(s, 'p3');
   assert.equal(reuse.codigo_erro, 'token_usado', 'uma geração por autorização');
-  assert.equal((await mcp('registrar_resultado_geracao', { ...ids(s), token_autorizacao: 'falso', resultado: 'gerada', arquivo_id: 'x', idempotency_key: key() })).codigo_erro, 'token_invalido');
+  assert.equal((await mcp('registrar_resultado_geracao', { ...ids(s), token_autorizacao: 'falso', resultado: 'gerada', arquivo_id: 'x', idempotency_key: key() })).codigo_erro, 'credencial_invalida', 'credencial antiga é opcional, mas se vier errada é recusada');
+  // outro administrador não opera o trabalho de quem o reservou (os ids não são credenciais)
+  assert.equal((await mcp('registrar_resultado_geracao', { ...ids(s), resultado: 'falha', idempotency_key: key() }, admin2Key)).codigo_erro, 'trabalho_de_outro_usuario');
+  assert.equal((await mcp('obter_trabalho_fotografico_pendente', { trabalho_id: s.trabalho_id, idempotency_key: key() }, admin2Key)).codigo_erro, 'trabalho_de_outro_usuario');
+  assert.equal((await publicar(s, 'p2')).codigo_erro, 'sem_aprovacao');
   assert.equal((await publicar(s, 'p2')).codigo_erro, 'sem_aprovacao');
   const base94 = { ...ids(s), notas: { ...NOTAS_OK, realismo: 20 }, nota_total: 94, fidelidade_confirmada: true, resultado: 'aprovada', justificativa: 'Boa foto, mas realismo um pouco abaixo do ideal.', idempotency_key: key() };
   assert.equal((await mcp('registrar_avaliacao_fotografica', base94)).codigo_erro, 'aprovacao_invalida');

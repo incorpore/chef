@@ -56,14 +56,14 @@ try {
   // 3) SDK oficial: fluxo inteiro (tarefa → autorizar → fragmentos → entregar) e desconecta
   const call = async (name, a) => { const r = await client.callTool({ name, arguments: a }); if (r.isError || ['negado','erro'].includes(r.structuredContent?.status)) throw new Error(`${name}: ${r.content?.[0]?.text}`); return r.structuredContent; };
   const t1 = await call('obter_proxima_tarefa_fotografica', { idempotency_key: 'e2e-tarefa-0001' });
-  ok('tarefa traz prompt explícito e credencial', t1.prompt_geracao?.length > 50 && t1.credencial, `#${t1.codigo_receita}`);
-  await call('autorizar_geracao_fotografica', { trabalho_id: t1.trabalho_id, tentativa_id: t1.tentativa_id, credencial: t1.credencial, idempotency_key: 'e2e-autoriza-0001' });
+  ok('tarefa traz prompt explícito e NENHUMA credencial', t1.prompt_geracao?.length > 50 && t1.credencial === undefined, `#${t1.codigo_receita}`);
+  await call('autorizar_geracao_fotografica', { trabalho_id: t1.trabalho_id, tentativa_id: t1.tentativa_id, idempotency_key: 'e2e-autoriza-0001' });
   const f1 = path.join(tmp, 'a.png'); await img(f1, 1536, 1024, 3);
   const buf = fs.readFileSync(f1); const CH = 128 * 1024; const sha = (b) => req('node:crypto').createHash('sha256').update(b).digest('hex');
   const s = await call('iniciar_transferencia_imagem', { mime_type: 'image/png', tamanho_total: buf.length, sha256: sha(buf), tamanho_fragmento: CH, trabalho_id: t1.trabalho_id, tentativa_id: t1.tentativa_id, idempotency_key: 'e2e-transf-0001' });
   for (let i = s.total_fragmentos - 1; i >= 0; i--) { const p = buf.subarray(i * CH, (i + 1) * CH); await call('enviar_fragmento_imagem', { transferencia_id: s.transferencia_id, indice: i, dados: p.toString('base64'), sha256_fragmento: sha(p) }); }
   const fin = await call('finalizar_transferencia_imagem', { transferencia_id: s.transferencia_id });
-  const e1 = await call('entregar_fotografia', { trabalho_id: t1.trabalho_id, tentativa_id: t1.tentativa_id, credencial: t1.credencial, arquivo_id: fin.arquivo_id, avaliacao: AVAL, idempotency_key: 'e2e-entrega-0001' });
+  const e1 = await call('entregar_fotografia', { trabalho_id: t1.trabalho_id, tentativa_id: t1.tentativa_id, arquivo_id: fin.arquivo_id, avaliacao: AVAL, idempotency_key: 'e2e-entrega-0001' });
   ok('SDK: fragmentos fora de ordem + entregar_fotografia', e1.operacao_id, `(${s.total_fragmentos} fragmentos, operação ${e1.operacao_id})`);
   await client.close();
   const pub1 = await until(() => q(`SELECT cover FROM recipes WHERE code='${t1.codigo_receita}' AND cover IS NOT NULL AND cover != ''`)[0]);
@@ -107,7 +107,7 @@ try {
   // 6b) REST (mesmas chamadas do modelo n8n), sem avaliação → aguardando avaliação; depois avaliação por outro avaliador (painel/REST)
   const R = async (m, u, b, n = 0) => { let r; try { r = await fetch(`${BASE}/api/v1/producao-fotos/${u}`, { method: m, headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: b ? JSON.stringify(b) : undefined }); } catch (e) { if (n < 2) return R(m, u, b, n + 1); throw e; } return r.json(); };
   const tt = await R('POST', 'v2/tarefa', { idempotency_key: 'n8n-execucao-0001' });
-  const c5 = { trabalho_id: tt.trabalho_id, tentativa_id: tt.tentativa_id, credencial: tt.credencial };
+  const c5 = { trabalho_id: tt.trabalho_id, tentativa_id: tt.tentativa_id };
   await R('POST', 'v2/autorizar', { ...c5, idempotency_key: 'n8n-autoriza-0001' });
   const f5 = path.join(tmp, 'e.png'); await img(f5);
   const b5 = fs.readFileSync(f5);
@@ -128,12 +128,12 @@ try {
   const webps = fs.readdirSync(env.UPLOADS_DIR).filter((f) => f.endsWith('.webp')).length;
   log(`  arquivos WebP em uploads: ${webps}`);
   const t6 = await R('POST', 'v2/tarefa', { idempotency_key: 'n8n-execucao-0002' });
-  const a6 = t6.trabalho_id ? await R('POST', 'v2/autorizar', { trabalho_id: t6.trabalho_id, tentativa_id: t6.tentativa_id, credencial: t6.credencial, idempotency_key: 'n8n-autoriza-0002' }) : t6;
+  const a6 = t6.trabalho_id ? await R('POST', 'v2/autorizar', { trabalho_id: t6.trabalho_id, tentativa_id: t6.tentativa_id, idempotency_key: 'n8n-autoriza-0002' }) : t6;
   ok('6ª autorização na janela de 6 h é recusada', a6.status !== 'ok' && /limite/.test(a6.codigo_erro || ''), JSON.stringify({ tarefa: t6.status, autorizar: a6.status, codigo: a6.codigo_erro, proxima: a6.proxima_autorizacao_disponivel || null }).slice(0, 200));
   ok('contagem continua 5 após a recusa', q('SELECT COUNT(*) n FROM photo_generation_attempts')[0].n === 5);
   // 8) sem vazamento de segredo nos logs
   const logs = srv.out + q("SELECT COALESCE(group_concat(detail, ' '), '') t FROM photo_audit_logs")[0].t;
-  ok('chave de API e credenciais fora dos logs', !logs.includes(KEY) && !logs.includes(t1.credencial));
+  ok('chave de API fora dos logs', !logs.includes(KEY));
 } catch (e) { console.error('ERRO:', e.stack || e.message, e.cause); if (srv) console.error(srv.out.slice(-3000)); results.push(['execução', false]); }
 finally { try { srv?.kill('SIGKILL'); } catch {} fs.rmSync(tmp, { recursive: true, force: true }); }
 const bad = results.filter(([, v]) => !v);

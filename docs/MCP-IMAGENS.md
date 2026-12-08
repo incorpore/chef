@@ -77,7 +77,7 @@ A API REST equivalente fica em `/api/v1/imagens/*` (veja `/api/docs`).
    O resultado traz o `arquivo_id`.
 5. `concluir_fotografia_universal` com ids, token, `codigo_receita`, `hash_conteudo`, `idempotency_key` (= `chave_idempotencia`), `arquivo_id` e a avaliação (notas, `nota_total`, `fidelidade_confirmada`, `rejeicoes_obrigatorias`, `justificativa`).
 
-Se algo parar no meio, use `obter_trabalho_fotografico_pendente` (credencial nova para a mesma tentativa, sem nova autorização) e repita o passo 5. **Reenviar o arquivo nunca gasta autorização.**
+Se algo parar no meio, use `obter_trabalho_fotografico_pendente` (mesma tentativa, sem nova autorização; o servidor reconhece você pela autenticação) e repita o passo 5. **Reenviar o arquivo nunca gasta autorização.**
 
 ## Origem (auditoria)
 

@@ -44,7 +44,7 @@ const TOOLS = [
 
   ['receber_imagem_universal', 'user', 'Receber imagem (URL, Base64 ou arquivo)',
     'Recebe UMA imagem por URL https, Base64/Data URI, arquivo_id já recebido ou (no ChatGPT) pelo parâmetro nativo "arquivo". Valida de verdade (assinatura binária, decodificação, tamanho, pixels) e devolve arquivo_id, SHA-256, formato, dimensões, tamanho e prazo de retenção. NÃO publica nada e NÃO consome autorização de geração. Para arquivos grandes, use iniciar_transferencia_imagem (fragmentos).',
-    { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: { fonte: FONTE, arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Em outros clientes use "fonte".' }, nome_arquivo: str('Opcional'), trabalho_id: str('Opcional (administrador): vincula o arquivo recebido ao trabalho fotográfico'), tentativa_id: str('Opcional, junto com trabalho_id'), credencial: str('Opcional, junto com trabalho_id: credencial do trabalho'), ...KEY, ...CLIENTE }, required: ['idempotency_key'], additionalProperties: false },
+    { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: { fonte: FONTE, arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Em outros clientes use "fonte".' }, nome_arquivo: str('Opcional'), trabalho_id: str('Opcional (administrador): vincula o arquivo recebido ao trabalho fotográfico'), tentativa_id: str('Opcional, junto com trabalho_id'), credencial: str('Opcional, obsoleto: não é mais necessário (o servidor confere que você é o dono do trabalho).'), ...KEY, ...CLIENTE }, required: ['idempotency_key'], additionalProperties: false },
     { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', '/imagens/receber', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
 
   ['iniciar_transferencia_imagem', 'user', 'Iniciar transferência de imagem',
@@ -92,14 +92,14 @@ const TOOLS = [
     safe(async (a, call) => call('GET', '/imagens/diagnostico')), { structured: true }],
 
   ['concluir_fotografia_universal', 'admin', 'Concluir fotografia (qualquer cliente)',
-    'Mesma conclusão do controlador fotográfico (concluir_fotografia), aceitando a imagem por qualquer modalidade: arquivo_id (de receber_imagem_universal ou finalizar_transferencia_imagem), fonte url/base64 ou o arquivo nativo do ChatGPT. Exige um trabalho autorizado (solicitar_proxima_fotografia ou obter_trabalho_fotografico_pendente) e aplica TODAS as regras: token, código e hash da receita, avaliação ≥ 95 e fidelidade, imagem repetida, marca-d\'água, WebP 1536×1024, publicação transacional só se a receita estiver sem capa, confirmação e auditoria. Reenviar o arquivo não consome nova autorização.',
+    'Mesma conclusão do controlador fotográfico (concluir_fotografia), aceitando a imagem por qualquer modalidade: arquivo_id (de receber_imagem_universal ou finalizar_transferencia_imagem), fonte url/base64 ou o arquivo nativo do ChatGPT. Exige um trabalho autorizado (solicitar_proxima_fotografia ou obter_trabalho_fotografico_pendente) e aplica TODAS as regras: dono do trabalho (sua autenticação), código e hash da receita, avaliação ≥ 95 e fidelidade, imagem repetida, marca-d\'água, WebP 1536×1024, publicação transacional só se a receita estiver sem capa, confirmação e auditoria. Reenviar o arquivo não consome nova autorização.',
     { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: {
-      trabalho_id: str('ID do trabalho'), tentativa_id: str('ID da tentativa'), token_autorizacao: str('Token da solicitação ou credencial_retomada'),
+      trabalho_id: str('ID do trabalho'), tentativa_id: str('ID da tentativa'), token_autorizacao: str('Opcional, obsoleto: não é mais necessário. O servidor autoriza pela sua identidade autenticada.'),
       codigo_receita: str('Código da receita'), hash_conteudo: str('hash_conteudo recebido'), idempotency_key: str('A chave_idempotencia da tentativa'),
       arquivo_id: str('Arquivo interno img_… (recomendado)'), fonte: FONTE, arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT' },
       notas: NOTAS, nota_total: int('Soma das notas (0–100)'), fidelidade_confirmada: bool('A imagem mostra exatamente o prato da receita'), rejeicoes_obrigatorias: HARD,
       justificativa: str('O que foi visto na imagem (mín. 20 caracteres)'), ...CLIENTE,
-    }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'codigo_receita', 'hash_conteudo', 'idempotency_key'], additionalProperties: false },
+    }, required: ['trabalho_id', 'tentativa_id', 'codigo_receita', 'hash_conteudo', 'idempotency_key'], additionalProperties: false },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     safe(async (a, call) => call('POST', '/producao-fotos/concluir', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
 ];

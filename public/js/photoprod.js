@@ -87,7 +87,7 @@
         const notas = Object.fromEntries(['fidelidade', 'realismo', 'texturas', 'aparencia_apetitosa', 'iluminacao', 'composicao', 'ausencia_artefatos'].map((k) => [k, Number(f[`n_${k}`].value)]));
         const rejeicoes = Object.fromEntries([...f.querySelectorAll('input[name^="h_"]')].filter((i) => i.checked).map((i) => [i.name.slice(2), true]));
         const ids = { trabalho_id: f.trabalho_id.value, tentativa_id: f.tentativa_id.value };
-        const r = await api(`${V2}/avaliacao`, { method: 'POST', body: { ...ids, arquivo_sha256: f.arquivo_sha256.value, notas, nota_total: Object.values(notas).reduce((a, n) => a + n, 0), fidelidade_confirmada: f.fidelidade_confirmada.checked, rejeicoes_obrigatorias: rejeicoes, justificativa: f.justificativa.value, idempotency_key: `painel-aval-${ids.tentativa_id}` } });
+        const r = await api(`${V2}/avaliacao`, { method: 'POST', body: { ...ids, avaliador: 'independente', arquivo_sha256: f.arquivo_sha256.value, notas, nota_total: Object.values(notas).reduce((a, n) => a + n, 0), fidelidade_confirmada: f.fidelidade_confirmada.checked, rejeicoes_obrigatorias: rejeicoes, justificativa: f.justificativa.value, idempotency_key: `painel-aval-${ids.tentativa_id}` } });
         if (r.estado === 'approved') { await api(`${V2}/publicar`, { method: 'POST', body: { ...ids, idempotency_key: `painel-pub-${ids.tentativa_id}` } }); toast('Aprovada: o worker vai publicar'); } else toast(`Avaliação registrada: ${UST[r.estado] || r.estado}`);
         f.hidden = true; f.reset(); return loadEngine();
       }

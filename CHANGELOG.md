@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12 — Segurança e compatibilidade MCP 2.0 (bloqueio no ChatGPT)
+
+- **Causa:** `obter_proxima_tarefa_fotografica` devolvia uma `credencial` (segredo de alta entropia) que o modelo precisava repassar a `autorizar_geracao_fotografica`. A camada de segurança do ChatGPT bloqueia esse repasse de segredo entre ferramentas.
+- **Autorização por identidade:** nenhuma ferramenta devolve ou exige credencial/token (`credencial`, `token_autorizacao`, `credencial_retomada` saíram das respostas e dos campos obrigatórios). O servidor confere o usuário autenticado, a propriedade do trabalho (`owner_user_id`, migração `2026_12_photo_owner`, preenchida a partir da auditoria sem apagar nada), o estado, a validade, o limite e a idempotência. Outro usuário recebe `trabalho_de_outro_usuario`. Clientes antigos que ainda enviam a credencial continuam funcionando (campo opcional, conferido se vier).
+- **Somente leitura de verdade:** `obter_status_producao_fotografica`, `diagnosticar_producao_fotografica`, `obter_relatorio_producao_fotografica` e `diagnosticar_producao_universal` gravavam no banco (recuperação de reservas). A recuperação passou para o worker (a cada minuto) e para as operações de escrita.
+- **Anotações revisadas:** ferramentas que sobrescrevem dados agora são `destructiveHint` (atualizar_receita, definir_capa, definir_video, definir_foto_do_passo, substituir_foto_galeria, usar_foto_gratis, alterar_configuracoes, seo_automatico, atualizar_categoria/produto/preço, moderar_comentario, restaurar_receitas_removidas, reconciliar/recuperar trabalhos).
+- **Diagnóstico:** o histórico de chamadas inclui as ferramentas do motor 2.0 (antes ficavam de fora).
+- **Testes:** `test/mcp-security.test.js` (reserva, autorização, recebimento, avaliação, entrega, publicação, recuperação, sem autenticação, trabalho de outro usuário, idempotência, limite, regressão de `readOnlyHint`, anotações). Exemplos, n8n e E2E atualizados.
+
 ## 2026-12 — Motor 2.0: correções e acréscimos
 
 - **Correção (reinício durante a publicação):** depois de um `kill -9` ou de uma atualização do contêiner no meio de uma publicação, a recuperação marcava a imagem aprovada como "reserva expirou" (`retry_wait`). A operação ficava presa ao lease do processo morto. Agora:

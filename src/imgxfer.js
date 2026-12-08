@@ -11,7 +11,7 @@
  *  F. http     URL de upload assinada, curta e de uso único (PUT), criada e finalizada pelo MCP
  *
  * Receber NÃO publica e NÃO consome autorização de geração. A publicação continua exclusivamente no controlador
- * fotográfico (photoprod.complete), com as mesmas regras (reserva, token, avaliação ≥ 95, capa existente, etc.).
+ * fotográfico (photoprod.complete), com as mesmas regras (reserva, dono do trabalho, avaliação ≥ 95, capa existente, etc.).
  *
  * Segurança: assinatura binária real, só JPEG/PNG/WebP, limite de bytes e de pixels (contra bombas de descompressão),
  * decodificação completa pelo sharp, nomes sanitizados, arquivos isolados por usuário, expiração automática, limites de

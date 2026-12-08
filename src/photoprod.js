@@ -323,6 +323,8 @@ function requestNext(ctx, a = {}) {
   const key = needKey(a.idempotency_key);
   const actor = actorOf(ctx);
   const origin = a.origem === 'manual' ? 'manual' : 'auto';
+  const uid = userIdOf(ctx);
+  if (!uid) throw err(401, 'nao_autenticado', 'Operação de produção fotográfica exige usuário autenticado.');
   recover();
   const d = db.get();
   const prev = idemGet(d, 'solicitar', key);
@@ -348,19 +350,18 @@ function requestNext(ctx, a = {}) {
       audit(d, { job: job.id, event: 'fila.criado', to: 'pending', detail: `#${rec.code} prioridade ${pick.priority}`, actor });
       job = getJob(d, job.id);
     }
-    const token = crypto.randomBytes(32).toString('base64url');
+    const token = crypto.randomBytes(32).toString('base64url'); // segredo interno (coluna única); nunca sai do servidor
     const attemptId = newId('pa');
     const until = sql(RESERVE_MIN * 60e3);
-    move(d, job, 'reserved', { actor, set: { worker_id: actor, reservation_token_hash: sha(token), reserved_until: until, heartbeat_at: sql(), content_hash: hash, priority: pick.priority, recipe_title: rec.title, idempotency_key: key } });
-    d.prepare('INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(attemptId, job.id, rec.code, sha(token), sql(), 'authorized', origin, `pub_${attemptId}`, 'chatgpt', sql());
+    move(d, job, 'reserved', { actor, set: { worker_id: actor, owner_user_id: uid, reservation_token_hash: sha(token), reserved_until: until, heartbeat_at: sql(), content_hash: hash, priority: pick.priority, recipe_title: rec.title, idempotency_key: key } });
+    d.prepare('INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, owner_user_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(attemptId, job.id, rec.code, sha(token), sql(), 'authorized', origin, `pub_${attemptId}`, 'chatgpt', uid, sql());
     fault('apos_autorizacao');
     move(d, job, 'generation_authorized', { actor, attempt: attemptId, set: { attempts: job.attempts + 1 }, detail: `autorização ${origin} (${w.usadas + 1}/${w.limite} na janela)` });
-    audit(d, { job: job.id, attempt: attemptId, event: 'autorizacao', detail: `token emitido; expira ${until} UTC`, actor });
+    audit(d, { job: job.id, attempt: attemptId, event: 'autorizacao', detail: `autorização do usuário ${uid}; expira ${until} UTC`, actor });
     const result = {
       trabalho_id: job.id,
       tentativa_id: attemptId,
-      token_autorizacao: token,
       codigo_receita: rec.code,
       titulo: rec.title,
       ingredientes: (rec.ingredients || []).map((i) => i.raw || [i.quantity, i.unit, i.name].filter(Boolean).join(' ')),
@@ -389,13 +390,52 @@ function fileIdOf(v) {
   if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.file_id === 'string') return v.file_id.trim().slice(0, 200);
   return str(v, 'arquivo_id', { required: false });
 }
-function checkToken(d, a) {
-  a = { ...a, trabalho_id: str(a.trabalho_id, 'trabalho_id', { max: 60 }), tentativa_id: str(a.tentativa_id, 'tentativa_id', { max: 60 }), token_autorizacao: str(a.token_autorizacao, 'token_autorizacao') };
-  const job = getJob(d, a.trabalho_id);
-  const at = getAttempt(d, a.tentativa_id);
+/** id numérico do usuário autenticado (OAuth, chave de API ou sessão); null sem identidade. */
+const userIdOf = (ctx) => { const n = Number(ctx?.user?.id); return Number.isInteger(n) && n > 0 ? n : null; };
+/** Credencial antiga (opcional, compatibilidade): se vier, precisa conferir; nunca substitui a identidade. */
+const legacyToken = (a) => { const t = a.credencial ?? a.token_autorizacao; return t === undefined || t === null || t === '' ? '' : str(t, 'credencial'); };
+/**
+ * Autorização pela IDENTIDADE do usuário autenticado — não por segredos devolvidos ao modelo.
+ * trabalho_id/tentativa_id são só identificadores: o acesso vem do usuário autenticado (escopo admin já exigido na rota),
+ * da propriedade do trabalho/tentativa, do estado e das regras de negócio (checadas por quem chama).
+ *   modo 'dono'       — só quem reservou/autorizou (gerar, entregar, registrar resultado, concluir)
+ *   modo 'avaliador'  — o dono ou outro usuário autenticado como avaliador independente
+ *   modo 'publicador' — o dono ou quem registrou a aprovação desta imagem
+ * Trabalhos antigos sem dono registrado passam a pertencer a quem os retoma, se o último executor era ele (ou ninguém).
+ */
+function access(d, ctx, job, at, a = {}, mode = 'dono') {
+  const uid = userIdOf(ctx);
+  if (!uid) throw err(401, 'nao_autenticado', 'Operação de produção fotográfica exige usuário autenticado (OAuth, chave de API ou sessão de administrador).');
+  const tok = legacyToken(a);
+  if (tok) {
+    const h = at ? at.auth_token_hash : job.reservation_token_hash;
+    if (!h || !sameHash(sha(tok), h)) throw err(403, 'credencial_invalida', 'A credencial informada não confere (ela é opcional: omita-a; o servidor usa a sua identidade autenticada).');
+  }
+  let owner = at?.owner_user_id ?? job.owner_user_id ?? null;
+  if (owner == null && mode !== 'dono') return { isOwner: false }; // avaliar/publicar não "assume" trabalho antigo
+  if (owner == null) {
+    if (job.worker_id && job.worker_id !== actorOf(ctx)) throw err(403, 'trabalho_de_outro_usuario', 'Este trabalho foi iniciado por outro usuário.');
+    owner = uid;
+    if (at) setAttempt(d, at.id, { owner_user_id: uid });
+    d.prepare('UPDATE photo_jobs SET owner_user_id = ? WHERE id = ? AND owner_user_id IS NULL').run(uid, job.id);
+    audit(d, { job: job.id, attempt: at?.id || null, event: 'dono.registrado', detail: 'trabalho antigo sem dono registrado: assumido por quem o retomou', actor: actorOf(ctx) });
+  }
+  const isOwner = Number(owner) === uid;
+  if (isOwner || mode === 'avaliador') return { isOwner };
+  if (mode === 'publicador' && at) {
+    const rv = d.prepare("SELECT reviewer FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(at.id);
+    const me = actorOf(ctx);
+    if (rv && (rv.reviewer === me || rv.reviewer.startsWith(`${me} `))) return { isOwner };
+  }
+  throw err(403, 'trabalho_de_outro_usuario', 'Este trabalho pertence a outro usuário; só quem o reservou pode operá-lo (avaliação independente e publicação pelo avaliador que aprovou são as exceções).');
+}
+/** Trabalho + tentativa pelos ids, com autorização por identidade (ver access). */
+function checkToken(d, a, ctx, mode = 'dono') {
+  const job = getJob(d, str(a.trabalho_id, 'trabalho_id', { max: 60 }));
+  const at = getAttempt(d, str(a.tentativa_id, 'tentativa_id', { max: 60 }));
   if (!job || !at || at.job_id !== job.id) throw err(404, 'tentativa_inexistente', 'Trabalho ou tentativa não encontrados (ou a tentativa não pertence a este trabalho)');
-  if (!a.token_autorizacao || !sameHash(sha(a.token_autorizacao), at.auth_token_hash)) throw err(403, 'token_invalido', 'Token de autorização inválido para esta tentativa');
-  return { job, at };
+  const acc = access(d, ctx, job, at, a, mode);
+  return { job: getJob(d, job.id), at: getAttempt(d, at.id), ...acc };
 }
 
 /** Resultado da geração (uma por autorização). */
@@ -411,7 +451,7 @@ function recordGeneration(ctx, a = {}) {
   const why = str(a.justificativa, 'justificativa', { required: false, max: 300 });
   recover(); // reserva vencida vira "retomável" antes de decidir
   return db.tx(() => {
-    const { job, at } = checkToken(d, a);
+    const { job, at } = checkToken(d, a, ctx);
     // Retomada: a reserva expirou, mas a imagem foi gerada para esta tentativa (sem nova autorização, sem contar de novo)
     if (a.resultado === 'gerada' && at.state === 'unknown') {
       const rec = recoverable(d, job, at);
@@ -466,7 +506,7 @@ function recordReview(ctx, a = {}) {
   const v = validateReview(a);
   if (a.resultado === 'aprovada' && !v.can) throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${v.why}. Registre como "rejeitada".`);
   return db.tx(() => {
-    const { job, at } = checkToken(d, a);
+    const { job, at } = checkToken(d, a, ctx);
     if (at.state !== 'generated') throw err(409, 'estado_invalido', `A tentativa está em "${at.state}"; só imagens geradas (e ainda não avaliadas) podem ser avaliadas`);
     if (job.state !== 'generated') throw err(409, 'estado_invalido', `O trabalho está em "${job.state}"`);
     if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; use obter_trabalho_fotografico_pendente para retomar');
@@ -555,7 +595,7 @@ async function publish(ctx, a = {}) {
   const d = db.get();
   // Fase 1: validações e reserva do passo "uploading"
   const claim = db.tx(() => {
-    const { job, at } = checkToken(d, a);
+    const { job, at } = checkToken(d, a, ctx, 'publicador');
     if (!a.idempotency_key || a.idempotency_key !== at.publish_key) throw err(400, 'chave_idempotencia_invalida', 'Use a chave_idempotencia emitida por solicitar_proxima_fotografia para esta tentativa');
     if (at.state === 'published') return { done: { status: 'ok', idempotente: true, receita: job.recipe_code, capa: at.cover_url, confirmado: true, observacao: 'Já publicada; nada foi repetido.' } };
     if (controller(d).state === 'paused') throw err(423, 'producao_pausada', 'Produção pausada pelo administrador; a publicação não foi feita');
@@ -747,8 +787,8 @@ function nextAction(d, job, at) {
 }
 
 /**
- * Retomada segura em outra mensagem/conversa: devolve os dados do trabalho e uma NOVA credencial para a mesma tentativa
- * (a anterior deixa de valer). Não cria autorização de geração e não consome saldo.
+ * Retomada segura em outra mensagem/conversa: devolve os dados do trabalho da MESMA tentativa ao seu dono (identificado pela
+ * autenticação; nenhum segredo é devolvido). Não cria autorização de geração e não consome saldo.
  */
 function pending(ctx, a = {}) {
   const key = needKey(a.idempotency_key);
@@ -763,26 +803,23 @@ function pending(ctx, a = {}) {
     const code = str(a.codigo_receita, 'codigo_receita', { required: false, max: 16 }).toUpperCase().replace(/^#/, '');
     if (jid) job = getJob(d, jid);
     else if (code) job = d.prepare('SELECT * FROM photo_jobs WHERE recipe_code = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1').get(code);
-    else {
-      job = d.prepare(`SELECT * FROM photo_jobs WHERE state IN (${ACTIVE.map(() => '?').join(',')}) LIMIT 1`).get(...ACTIVE);
+    else { // só trabalhos do próprio usuário (ou antigos sem dono registrado)
+      const uid = userIdOf(ctx);
+      job = d.prepare(`SELECT * FROM photo_jobs WHERE state IN (${ACTIVE.map(() => '?').join(',')}) AND (owner_user_id = ? OR owner_user_id IS NULL) LIMIT 1`).get(...ACTIVE, uid);
       if (!job) { // a mais recente que ainda pode ser retomada
-        for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' ORDER BY updated_at DESC LIMIT 10").all()) {
+        for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state = 'retry_wait' AND last_error = 'reserva_expirada' AND (owner_user_id = ? OR owner_user_id IS NULL) ORDER BY updated_at DESC LIMIT 10").all(uid)) {
           const at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(j.id);
           if (at && recoverable(d, j, at).ok) { job = j; break; }
         }
       }
     }
     if (!job) throw err(404, 'nada_pendente', 'Nenhum trabalho fotográfico pendente para retomar. Use solicitar_proxima_fotografia para começar outro.');
-    const at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(job.id);
+    let at = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(job.id);
+    if (at) { access(d, ctx, job, at, {}); at = getAttempt(d, at.id); } // só o dono retoma (sem segredo devolvido ao cliente)
+    else if (job.owner_user_id != null && job.owner_user_id !== userIdOf(ctx)) throw err(403, 'trabalho_de_outro_usuario', 'Este trabalho pertence a outro usuário.');
     const rec = require('./recipes').getById(job.recipe_id);
     const next = nextAction(d, job, at);
-    let token = null;
-    if (at && next.acao === 'concluir_fotografia') { // nova credencial para a MESMA tentativa (não é nova autorização)
-      token = crypto.randomBytes(32).toString('base64url');
-      setAttempt(d, at.id, { auth_token_hash: sha(token) });
-      if (ACTIVE.includes(job.state)) d.prepare('UPDATE photo_jobs SET reservation_token_hash = ? WHERE id = ?').run(sha(token), job.id);
-      audit(d, { job: job.id, attempt: at.id, event: 'credencial.reemitida', detail: 'retomada (credencial anterior invalidada; nenhuma autorização nova)', actor });
-    }
+    if (at && next.acao === 'concluir_fotografia') audit(d, { job: job.id, attempt: at.id, event: 'retomada', detail: 'retomada pelo dono (nenhuma autorização nova)', actor });
     const review = at && d.prepare('SELECT fidelity fidelidade, realism realismo, textures texturas, appetizing aparencia_apetitosa, lighting iluminacao, composition composicao, no_artifacts ausencia_artefatos, total nota_total, fidelity_confirmed fidelidade_confirmada, hard_failures rejeicoes, result resultado, justification justificativa FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
     const out = {
       status: 'ok',
@@ -796,7 +833,6 @@ function pending(ctx, a = {}) {
       estado_tentativa: at?.state || null,
       arquivo_id: at?.file_id || null,
       arquivo_no_servidor: !!(at && hasOriginal(at)),
-      credencial_retomada: token,
       hash_conteudo: job.content_hash,
       chave_idempotencia: at?.publish_key || null,
       avaliacao: review ? { ...review, fidelidade_confirmada: !!review.fidelidade_confirmada, rejeicoes: JSON.parse(review.rejeicoes || '[]') } : null,
@@ -804,7 +840,7 @@ function pending(ctx, a = {}) {
       instrucao: next.texto,
       reserva_expira_em: iso(job.reserved_until),
       retomavel_ate: at ? new Date(Date.parse(iso(at.authorized_at)) + graceH() * 3600e3).toISOString() : null,
-      observacao: 'Esta retomada não cria autorização nova nem consome saldo. Use credencial_retomada no lugar do token anterior (que deixou de valer).',
+      observacao: 'Esta retomada não cria autorização nova nem consome saldo. Continue com trabalho_id e tentativa_id: o servidor reconhece você pela sua autenticação (não há credencial a repassar).',
     };
     idemSet(d, 'pendente', key, out);
     return out;
@@ -821,9 +857,9 @@ async function complete(ctx, a = {}) {
   const d = db.get();
   const key = str(a.idempotency_key, 'idempotency_key');
   recover();
-  // 1) Pré-checagem sem gravar nada (não baixa arquivo com credencial errada)
+  // 1) Pré-checagem (não baixa arquivo de quem não é o dono do trabalho)
   const pre = (() => {
-    const { job, at } = checkToken(d, a);
+    const { job, at } = db.tx(() => checkToken(d, a, ctx), { immediate: true });
     if (key !== at.publish_key) throw err(400, 'chave_idempotencia_invalida', 'Use a chave_idempotencia desta tentativa (de solicitar_proxima_fotografia ou obter_trabalho_fotografico_pendente)');
     if (at.state === 'published') return { done: { status: 'ok', idempotente: true, receita: job.recipe_code, capa: at.cover_url, confirmado: true, observacao: 'Já publicada; nada foi repetido.' } };
     const saved = idemGet(d, 'concluir', key);
@@ -867,7 +903,7 @@ async function complete(ctx, a = {}) {
   const claim = db.tx(() => {
     const job = getJob(d, pre.job.id);
     at = getAttempt(d, at.id);
-    if (!sameHash(sha(a.token_autorizacao), at.auth_token_hash)) throw err(403, 'token_invalido', 'Credencial inválida (foi reemitida?)');
+    access(d, ctx, job, at, a); // a identidade continua sendo a do dono (sem segredo a revalidar)
     const fileId = got ? String(got.externalId).slice(0, 200) : at.file_id;
     if (got) setAttempt(d, at.id, { transfer_source: got.source, client_origin: JSON.stringify(got.origin).slice(0, 400) });
     const r = recipeRow(d, job.recipe_id);
@@ -907,8 +943,7 @@ async function complete(ctx, a = {}) {
 }
 
 /** Diagnóstico: o que está acontecendo e qual a próxima ação. */
-async function diagnose() {
-  recover();
+async function diagnose() { // somente leitura: a recuperação roda no worker e nas operações de escrita
   const d = db.get();
   const c = controller(d);
   const w = windowInfo(d);
@@ -958,7 +993,7 @@ async function diagnose() {
     falhas_tecnicas_seguidas: c.consecutive_tech_failures,
     alerta: c.alert || null,
     limite: w,
-    trabalhos_ativos: active.map((j) => ({ trabalho_id: j.id, codigo: j.recipe_code, estado: j.state, reserva_expira_em: iso(j.reserved_until), reserva_valida: j.reserved_until >= now, credencial_valida_ate: iso(j.reserved_until) })),
+    trabalhos_ativos: active.map((j) => ({ trabalho_id: j.id, codigo: j.recipe_code, estado: j.state, reserva_expira_em: iso(j.reserved_until), reserva_valida: j.reserved_until >= now })),
     trabalhos_interrompidos_retomaveis: recoverables,
     reservas_vencidas_sem_tratar: stuck.length,
     ultima_operacao: calls[0] ? { quando: iso(calls[0].created_at), ferramenta: calls[0].tool, resultado: calls[0].status, correlacao_id: calls[0].correlation_id } : (lastAudit ? { quando: iso(lastAudit.created_at), evento: lastAudit.event, detalhe: lastAudit.detail } : null),
@@ -976,7 +1011,10 @@ async function diagnose() {
     ],
   };
 }
-const PHOTO_TOOLS = ['obter_status_producao_fotografica', 'solicitar_proxima_fotografia', 'registrar_resultado_geracao', 'registrar_avaliacao_fotografica', 'publicar_fotografia_validada', 'concluir_fotografia', 'obter_trabalho_fotografico_pendente', 'recuperar_trabalhos_interrompidos', 'diagnosticar_producao_fotografica', 'pausar_producao_fotografica', 'retomar_producao_fotografica', 'obter_relatorio_producao_fotografica'];
+const PHOTO_TOOLS = ['obter_status_producao_fotografica', 'solicitar_proxima_fotografia', 'registrar_resultado_geracao', 'registrar_avaliacao_fotografica', 'publicar_fotografia_validada', 'concluir_fotografia', 'obter_trabalho_fotografico_pendente', 'recuperar_trabalhos_interrompidos', 'diagnosticar_producao_fotografica', 'pausar_producao_fotografica', 'retomar_producao_fotografica', 'obter_relatorio_producao_fotografica',
+  // motor 2.0 e recebimento universal (antes ficavam fora do diagnóstico: um bloqueio no cliente não aparecia aqui)
+  'concluir_fotografia_universal', 'descobrir_capacidades_fotograficas', 'obter_proxima_tarefa_fotografica', 'autorizar_geracao_fotografica', 'entregar_fotografia', 'registrar_avaliacao_imagem',
+  'solicitar_publicacao_imagem', 'consultar_trabalho_fotografico', 'listar_trabalhos_pendentes', 'reconciliar_trabalhos_fotograficos', 'diagnosticar_producao_universal', 'gerar_com_fornecedor'];
 const setAttemptTx = (id, cols) => db.tx(() => setAttempt(db.get(), id, cols));
 
 /** Conversão própria (para distinguir falha de marca-d'água e de WebP) + verificação do resultado. */
@@ -1031,8 +1069,7 @@ function adminJob(ctx, id, action, note = '') {
 }
 
 // ---------------- leitura ----------------
-function status() {
-  recover();
+function status() { // somente leitura (readOnlyHint): não chama recover()
   const d = db.get();
   const c = controller(d);
   const w = windowInfo(d);
@@ -1130,7 +1167,7 @@ module.exports = {
   // Usados pelo motor universal (src/photoengine.js): mesmas regras, mesma máquina de estados
   _internals: {
     err, sql, iso, sha, newId, sameHash, actorOf, str, needKey, idemGet, idemSet, audit, move, setAttempt, getJob, getAttempt, recipeRow, contentHash,
-    controller, windowInfo, techFailure, recover, pickCandidate, instructions, RESTRICTIONS, checkToken, validateReview, applyReview, storeOriginal,
+    controller, windowInfo, techFailure, recover, pickCandidate, instructions, RESTRICTIONS, checkToken, access, userIdOf, validateReview, applyReview, storeOriginal,
     loadOriginal, hasOriginal, originalFile, publishCore, finishFromStaging, recoverable, nextAction, backoffMs, maxAttempts, graceH, activeCount, hasLiveOp,
     ACTIVE, TERMINAL, RESERVE_MIN, dirs,
   },

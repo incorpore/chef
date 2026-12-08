@@ -37,7 +37,7 @@ const TOOLS = [
   ['restaurar_receitas_removidas', 'admin', 'Restaurar receitas removidas',
     'Desfaz remoções por duplicidade a partir do backup (por lote ou por códigos): a receita volta com o mesmo código, endereço, comentários, votos e tags, e os redirecionamentos são retirados.',
     { type: 'object', properties: { lote_id: str('ID do lote (resultado de remover_receitas_duplicadas_lote)'), codigos: arr('Códigos das receitas a restaurar') }, additionalProperties: false },
-    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     async (a, call) => ({ status: 'ok', ...(await call('POST', '/duplicadas/restaurar', a)) }), { structured: true }],
 
   ['listar_backups_duplicadas', 'admin', 'Listar backups de duplicadas', 'Receitas removidas por duplicidade (lote, código, principal em que foi mesclada, data e se já foi restaurada).',

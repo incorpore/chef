@@ -35,6 +35,7 @@ let fake;
 let base;
 let F;
 let adminKey;
+let admin2Key;
 let id = 0;
 let offset = 0;
 let seed = 100;
@@ -51,12 +52,12 @@ const NOTAS_OK = { fidelidade: 30, realismo: 24, texturas: 15, aparencia_apetito
 const NOTAS_RUINS = { fidelidade: 20, realismo: 20, texturas: 10, aparencia_apetitosa: 8, iluminacao: 8, composicao: 4, ausencia_artefatos: 3 }; // 73
 const AVAL_OK = { notas: NOTAS_OK, nota_total: 98, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto e fiel à receita, foto realista, sem texto nem artefatos.' };
 
-async function rpc(name, args) {
-  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
+async function rpc(name, args, k = adminKey) {
+  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${k}` }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
   return res.json();
 }
-async function mcp(name, args) {
-  const body = await rpc(name, args);
+async function mcp(name, args, k = adminKey) {
+  const body = await rpc(name, args, k);
   if (body.error) return { status: 'negado', erro: body.error.message };
   const r = body.result;
   return r.structuredContent || { status: r.isError ? 'negado' : 'ok', erro: r.content[0].text };
@@ -88,6 +89,7 @@ test.before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
   adminKey = auth.createApiKey(adminId, 'c').key;
+  admin2Key = auth.createApiKey(auth.createUser({ email: 'adm2@exemplo.com', name: 'Adm2', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' }), 'c').key;
   const list = [['Bolo de milho cremoso', 'milho verde\nleite\novos'], ['Pudim de leite', 'leite condensado\nleite\novos'], ['Feijoada', 'feijão preto\ncarnes'], ['Lasanha', 'massa de lasanha\nmolho\nqueijo'],
     ['Brigadeiro', 'leite condensado\nchocolate em pó'], ['Coxinha', 'frango\nmassa de batata'], ['Quindim', 'gemas\ncoco ralado'], ['Moqueca', 'peixe\nleite de coco\ndendê'],
     ['Escondidinho', 'mandioca\ncarne-seca'], ['Pão de queijo', 'polvilho\nqueijo minas'], ['Torta de limão', 'limão\nbiscoito'], ['Arroz doce', 'arroz\ncanela'], ['Canjica', 'milho branco\namendoim'],
@@ -181,21 +183,21 @@ test('interrupção logo após a geração (caso EEV7T8): retomada em outra conv
   assert.equal(p.proxima_acao, 'concluir_fotografia');
   assert.equal(p.arquivo_no_servidor, false);
   assert.match(p.instrucao, /MESMA imagem/);
-  assert.ok(p.credencial_retomada && p.credencial_retomada !== s.token_autorizacao);
+  assert.equal(p.credencial_retomada, undefined, 'a retomada não devolve segredo: o dono é reconhecido pela autenticação');
   assert.ok(p.ingredientes.length && p.modo_de_preparo.length && p.titulo);
   assert.equal(p.hash_conteudo, s.hash_conteudo);
   assert.equal(p.chave_idempotencia, s.chave_idempotencia);
   assert.equal(await used(), n, 'retomar não consome autorização');
-  // o token antigo deixou de valer
-  const old = await concluir(s, await newImg());
-  assert.equal(old.codigo_erro, 'token_invalido');
+  // outro administrador não conclui o trabalho de quem o reservou (trabalho_id/tentativa_id não são credenciais)
+  const other0 = await mcp('concluir_fotografia', { ...ids(s), codigo_receita: s.codigo_receita, hash_conteudo: s.hash_conteudo, idempotency_key: s.chave_idempotencia, arquivo: file(await newImg()), ...AVAL_OK }, admin2Key);
+  assert.equal(other0.codigo_erro, 'trabalho_de_outro_usuario');
+  assert.equal(attempt(s.tentativa_id).state, 'unknown', 'nada mudou com o acesso indevido');
   // a receita não volta para a fila durante o período de graça
   const other = await solicitar();
   assert.notEqual(other.codigo_receita, s.codigo_receita);
   // com outra execução ativa, a retomada espera (uma execução por vez)
   const busy = await pendente({ codigo_receita: s.codigo_receita });
   assert.equal(busy.proxima_acao, 'aguardar');
-  assert.equal(busy.credencial_retomada, null);
   assert.equal((await concluir(other, await newImg())).status, 'ok');
   // agora conclui com a imagem gerada na conversa original
   const img = await newImg();
@@ -205,8 +207,8 @@ test('interrupção logo após a geração (caso EEV7T8): retomada em outra conv
   assert.equal(recipeOf(s).cover, r.capa);
   assert.equal(attempt(s.tentativa_id).state, 'published');
   assert.equal(await used(), n + 1, 'só a outra solicitação contou; nada contado em dobro');
-  const ev = db.get().prepare("SELECT COUNT(*) n FROM photo_audit_logs WHERE attempt_id = ? AND event = 'credencial.reemitida'").get(s.tentativa_id).n;
-  assert.ok(ev >= 1, 'reemissão auditada');
+  const ev = db.get().prepare("SELECT COUNT(*) n FROM photo_audit_logs WHERE attempt_id = ? AND event = 'retomada'").get(s.tentativa_id).n;
+  assert.ok(ev >= 1, 'retomada auditada');
 });
 
 test('geração registrada e reserva expirada: o arquivo só existe no ChatGPT → pede reenvio explícito, depois publica', async () => {
@@ -238,7 +240,6 @@ test('mais de 24 h depois: a tentativa não é mais retomável e a receita volta
   const p = await pendente({ codigo_receita: s.codigo_receita });
   assert.equal(p.proxima_acao, 'solicitar_proxima_fotografia');
   assert.match(p.instrucao, /mais de 24 h/);
-  assert.equal(p.credencial_retomada, null);
   const r = await mcp('concluir_fotografia', { ...ids(s), codigo_receita: s.codigo_receita, hash_conteudo: s.hash_conteudo, idempotency_key: s.chave_idempotencia, arquivo: file(await newImg()), ...AVAL_OK });
   assert.equal(r.status, 'negado');
   assert.equal(recipeOf(s).cover || '', '');

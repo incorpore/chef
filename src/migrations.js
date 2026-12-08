@@ -353,6 +353,22 @@ INSERT OR IGNORE INTO photo_worker_state (id) VALUES (1);
       d.exec('DROP TABLE IF EXISTS photo_operations; DROP TABLE IF EXISTS photo_providers; DROP TABLE IF EXISTS photo_engine_settings; DROP TABLE IF EXISTS photo_worker_state;');
     },
   },
+  {
+    id: '2026_12_photo_owner',
+    description: 'Produção fotográfica: dono (usuário autenticado) de cada trabalho e tentativa — a autorização passa a vir da identidade, não de credenciais devolvidas ao modelo',
+    up(d) {
+      const has = (t, c) => d.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c);
+      for (const t of ['photo_jobs', 'photo_generation_attempts']) if (!has(t, 'owner_user_id')) d.exec(`ALTER TABLE ${t} ADD COLUMN owner_user_id INTEGER`);
+      // Preenchimento sem apagar nada: tentativa ← quem a autorizou (trilha de auditoria); trabalho ← quem o reservou
+      d.exec(`UPDATE photo_generation_attempts SET owner_user_id = (
+        SELECT u.id FROM photo_audit_logs l JOIN users u ON (u.email = l.actor OR 'user:' || u.id = l.actor)
+        WHERE l.attempt_id = photo_generation_attempts.id ORDER BY l.id LIMIT 1) WHERE owner_user_id IS NULL`);
+      d.exec(`UPDATE photo_jobs SET owner_user_id = (SELECT u.id FROM users u WHERE u.email = photo_jobs.worker_id OR 'user:' || u.id = photo_jobs.worker_id) WHERE owner_user_id IS NULL AND worker_id != ''`);
+      d.exec(`UPDATE photo_jobs SET owner_user_id = (SELECT a.owner_user_id FROM photo_generation_attempts a WHERE a.job_id = photo_jobs.id AND a.owner_user_id IS NOT NULL ORDER BY a.authorized_at DESC LIMIT 1) WHERE owner_user_id IS NULL`);
+      d.exec('CREATE INDEX IF NOT EXISTS idx_photo_jobs_owner ON photo_jobs(owner_user_id)');
+    },
+    down(d) { d.exec('DROP INDEX IF EXISTS idx_photo_jobs_owner'); },
+  },
 ];
 
 function ensure(d) {
