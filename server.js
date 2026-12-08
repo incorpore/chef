@@ -20,6 +20,8 @@ const app = createApp();
 require('./src/photoprod').startup();
 // Imagens recebidas: limpa temporários vencidos e mantém transferências abertas retomáveis após reinício
 require('./src/imgxfer').startup();
+// Motor fotográfico 2.0: worker persistente (publica imagens aprovadas sem depender do agente; retoma após reinício)
+require('./src/photoworker').start();
 // Retoma envios da newsletter que estavam em andamento quando o servidor parou
 require('./src/notify').kick();
 // Afiliados: atualiza preços/links e busca utensílios automaticamente (a cada 20 min verifica o que venceu)

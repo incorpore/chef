@@ -564,3 +564,11 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .pp-table img { width: 96px; height: 64px; object-fit: cover; border-radius: 8px; display: block; }
 .pp-errors { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; overflow-wrap: anywhere; }
 @media (max-width: 700px) { .pp-table tr { display: block; } .pp-table td { display: block; } .pp-table td:first-child { grid-row: auto; } }
+.pp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 14px; }
+.pp-scores { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 0 12px; }
+.pp-hard { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 0 16px; }
+.pp-comp { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.pp-comp div { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; overflow-wrap: anywhere; }
+.pp-comp div.atencao { border-color: var(--warn); }
+.pp-review-form, .pp-provider-form { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
+.pp-attach { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 14px; align-items: end; }

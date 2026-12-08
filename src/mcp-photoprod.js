@@ -39,13 +39,13 @@ const TOOLS = [
     safe(async (a, call) => call('GET', '/producao-fotos/status')), { structured: true }],
 
   ['solicitar_proxima_fotografia', 'admin', 'Solicitar próxima fotografia',
-    'Seleciona, reserva e AUTORIZA uma única receita (a mais popular sem foto, sem duplicadas). Devolve só os dados dessa receita, o token de uso único, restrições e instruções fotográficas. Gere UMA imagem e registre o resultado. Limite: 5 autorizações a cada 6 h (toda autorização conta). Nega se houver execução ativa, pausa ou limite atingido (informando quando haverá a próxima).',
+    'Seleciona, reserva e AUTORIZA uma única receita (a mais popular sem foto, sem duplicadas). Devolve só os dados dessa receita, o token de uso único, restrições, instruções fotográficas e prompt_geracao (prompt explícito pronto para o gerador). Gere UMA imagem e registre o resultado. Limite: 5 autorizações a cada 6 h (toda autorização conta). Nega se houver execução ativa, pausa ou limite atingido (informando quando haverá a próxima).',
     { type: 'object', properties: { ...KEY, origem: str('auto (padrão) ou manual (teste feito pela pessoa; também conta no limite)', { enum: ['auto', 'manual'] }) }, required: ['idempotency_key'], additionalProperties: false },
     WRITE, safe(async (a, call) => ({ status: 'ok', ...(await call('POST', '/producao-fotos/solicitar', a)) })), { structured: true }],
 
   ['registrar_resultado_geracao', 'admin', 'Registrar resultado da geração',
     'Informa o que aconteceu com a geração autorizada (não transfere a imagem): "gerada" (com arquivo_id = file_id da imagem, como TEXTO), "falha" (com codigo_erro), "recusada_pelo_gerador", "desconhecido" ou "gerando" (sinal de vida que estende a reserva). Uma geração por autorização: depois de falha/recusa/desconhecido, peça nova autorização. Se a reserva já expirou mas a imagem foi gerada, use obter_trabalho_fotografico_pendente + concluir_fotografia.',
-    { type: 'object', properties: { ...IDS, resultado: str('Resultado', { enum: ['gerada', 'falha', 'recusada_pelo_gerador', 'desconhecido', 'gerando'] }), arquivo_id: str('file_id da imagem gerada, como texto (ex.: "file_000…"); obrigatório se "gerada"'), codigo_erro: str('Código do erro, se houver'), justificativa: str('Explicação curta'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'resultado', 'idempotency_key'], additionalProperties: false },
+    { type: 'object', properties: { ...IDS, resultado: str('Resultado (nao_iniciada = o gerador recusou antes de começar)', { enum: ['gerada', 'falha', 'recusada_pelo_gerador', 'desconhecido', 'gerando', 'nao_iniciada'] }), arquivo_id: str('file_id da imagem gerada, como texto (ex.: "file_000…"); obrigatório se "gerada"'), codigo_erro: str('Código do erro, se houver'), justificativa: str('Explicação curta'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'token_autorizacao', 'resultado', 'idempotency_key'], additionalProperties: false },
     WRITE, safe(async (a, call) => call('POST', '/producao-fotos/resultado', a)), { structured: true }],
 
   ['registrar_avaliacao_fotografica', 'admin', 'Registrar avaliação da fotografia',

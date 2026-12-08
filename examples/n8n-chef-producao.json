@@ -1,0 +1,253 @@
+{
+  "name": "Chef — Produção Fotográfica 2.0 (REST)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 2
+            }
+          ]
+        }
+      },
+      "name": "A cada 2 horas",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/api/v1/producao-fotos/tarefa",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            }
+          ]
+        },
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ idempotency_key: 'n8n-' + $execution.id }) }}"
+      },
+      "name": "1. Próxima tarefa",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ !!$json.trabalho_id }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Tem tarefa?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/api/v1/producao-fotos/autorizar",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            }
+          ]
+        },
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ trabalho_id: $('1. Próxima tarefa').item.json.trabalho_id, tentativa_id: $('1. Próxima tarefa').item.json.tentativa_id, credencial: $('1. Próxima tarefa').item.json.credencial }) }}"
+      },
+      "name": "2. Autorizar geração",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "notice": "SUBSTITUA ESTE NÓ pelo seu gerador de imagens. Use $('1. Próxima tarefa').item.json.prompt_completo como prompt (horizontal 3:2, 1536×1024). Ele deve devolver { url_imagem } (https público) ou { imagem_base64, mime_type }. Gere UMA imagem por autorização."
+      },
+      "name": "3. Seu gerador (substituir)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        980,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/api/v1/producao-fotos/entregar",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            }
+          ]
+        },
+        "options": {},
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ trabalho_id: $('1. Próxima tarefa').item.json.trabalho_id, tentativa_id: $('1. Próxima tarefa').item.json.tentativa_id, credencial: $('1. Próxima tarefa').item.json.credencial, fonte: $json.imagem_base64 ? { tipo: 'base64', dados: $json.imagem_base64, mime_type: $json.mime_type || 'image/png' } : { tipo: 'url', url: $json.url_imagem }, cliente: { cliente: 'n8n' } }) }}"
+      },
+      "name": "4. Entregar fotografia",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 60,
+        "unit": "seconds"
+      },
+      "name": "Esperar",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1420,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CHEF_URL }}/api/v1/producao-fotos/consulta?trabalho_id={{ $('1. Próxima tarefa').item.json.trabalho_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "5. Consultar",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1640,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "A cada 2 horas": {
+      "main": [
+        [
+          {
+            "node": "1. Próxima tarefa",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Próxima tarefa": {
+      "main": [
+        [
+          {
+            "node": "Tem tarefa?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Autorizar geração": {
+      "main": [
+        [
+          {
+            "node": "3. Seu gerador (substituir)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Seu gerador (substituir)": {
+      "main": [
+        [
+          {
+            "node": "4. Entregar fotografia",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Entregar fotografia": {
+      "main": [
+        [
+          {
+            "node": "Esperar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Esperar": {
+      "main": [
+        [
+          {
+            "node": "5. Consultar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tem tarefa?": {
+      "main": [
+        [
+          {
+            "node": "2. Autorizar geração",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {},
+  "meta": {
+    "observacao": "Sem avaliação: a imagem fica 'aguardando avaliação' no Painel → Produção de fotos (um administrador avalia vendo a imagem). Defina CHEF_URL e CHEF_KEY nas variáveis de ambiente do n8n. Modelo não testado dentro do n8n: as chamadas HTTP são as mesmas testadas pelo cliente de referência."
+  }
+}

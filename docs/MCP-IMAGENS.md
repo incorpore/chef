@@ -3,6 +3,7 @@
 Protocolo `chef-img/1`. Funciona com qualquer cliente que fale MCP (JSON-RPC 2.0 em `POST /mcp`) e consiga usar pelo menos uma modalidade abaixo. Não exige SDK de fornecedor nem API paga.
 
 - **Receber uma imagem nunca publica nada e nunca consome autorização de geração.**
+- **Novo (2.0):** para produzir capas, prefira `entregar_fotografia` (ver [PRODUCAO-FOTOGRAFICA.md](PRODUCAO-FOTOGRAFICA.md)): recebe por qualquer modalidade abaixo, avalia e deixa a publicação com o worker do servidor.
 - **Publicar continua exclusivo do controlador fotográfico** (`concluir_fotografia_universal` / `concluir_fotografia`), com as mesmas regras de sempre: reserva, token, código e hash da receita, nota ≥ 95, imagem repetida, marca-d'água, WebP 1536 × 1024, capa existente nunca substituída e limite de 5 autorizações em 6 h.
 
 ## Autenticação
@@ -175,5 +176,6 @@ O grupo de trabalho de *File Uploads* do MCP propõe uma extensão (SEP-2356: ma
 | Cliente JSON-RPC próprio em Node.js (`examples/mcp-imagem-cliente.mjs`) | ✅ Testado contra um servidor real: fragmentos (39 × 128 KiB, ~5 MB), base64, upload HTTP, teste, retomada após derrubar e reiniciar o servidor. |
 | Cliente em Python (`examples/mcp_imagem_cliente.py`) | ✅ Testado: fragmentos e base64. |
 | SDK oficial `@modelcontextprotocol/sdk` 1.32.2 (TypeScript, transporte Streamable HTTP) | ✅ Testado: `tools/list`, 77 fragmentos em ordem aleatória, conclusão da fotografia com publicação, repetição idempotente e diagnóstico. |
+| Produção 2.0: SDK oficial + clientes de referência Node/Python + REST (`scripts/e2e-producao-fotos.mjs`) | ✅ Testado com o processo real do servidor: descoberta, fragmentos fora de ordem, entrega, publicação após o cliente desconectar, `kill -9` + reinício, limite da janela. |
 | ChatGPT (`openai/fileParams`) | ✅ Compatibilidade mantida (testes automatizados com o mesmo formato de objeto). O envio real do ChatGPT foi validado antes desta versão; esta versão não foi testada no ChatGPT real. |
 | Claude Code, Codex, Antigravity, Gemini, n8n real | ⚠️ **Não testados nesta entrega** (sem acesso a essas plataformas aqui). Devem funcionar pelas modalidades padrão (url, base64, fragmentos), mas isso não foi comprovado. |

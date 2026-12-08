@@ -115,7 +115,12 @@ Basta colar os IDs; os scripts são inseridos automaticamente:
 ### PWA
 O PWA tem manifest, ícones *maskable*, atalhos e service worker com offline: as receitas visitadas e favoritadas ficam disponíveis sem internet. A interface tem barra de abas no estilo app nativo, tema claro/escuro e convite de instalação.
 
-### Produção de fotos pelo ChatGPT (controlador)
+### Produção Fotográfica 2.0 (motor universal)
+Pipeline persistente e independente de fornecedor para as capas: **qualquer agente MCP** (ChatGPT, Claude, n8n, scripts) pede uma tarefa com prompt explícito, autoriza, gera **uma** imagem e a entrega por URL, Base64, fragmentos, upload HTTP, arquivo do ChatGPT ou id interno. A partir daí o **worker do servidor** guarda, confere o hash, aplica a avaliação (≥ 95, vinculada ao arquivo), marca-d’água, WebP e publica em transação — **mesmo com o agente desconectado** e sobrevivendo a reinícios. Limite padrão de 5 autorizações por 6 h (configurável, mais limites por fornecedor, conta, concorrência, intervalo e orçamento). Fornecedores integrados opcionais (ComfyUI, HTTP próprio, APIs compatíveis) ficam desligados; pagos só com autorização de custo e orçamento. Painel → Produção de fotos mostra componentes, worker, imagens aguardando avaliação (com formulário), anexo manual, operações, fornecedores e limites.
+
+📘 Guia completo: [docs/PRODUCAO-FOTOGRAFICA.md](docs/PRODUCAO-FOTOGRAFICA.md) · clientes de referência: `examples/chef-producao-cliente.mjs`, `examples/chef_producao_cliente.py`, `examples/n8n-chef-producao.json` · histórico: [CHANGELOG.md](CHANGELOG.md).
+
+### Produção de fotos pelo ChatGPT (controlador — fluxo anterior, continua funcionando)
 O servidor é a **única fonte de verdade** da produção de fotos: fila, reservas, autorizações, limite, avaliações e publicações ficam no banco (o ChatGPT não precisa lembrar de nada). Sem API paga de imagens: usa o gerador nativo do ChatGPT.
 
 **Uma execução** = uma receita e uma geração:

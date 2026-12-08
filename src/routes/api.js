@@ -565,6 +565,84 @@ router.delete('/imagens/transferencias/:id', auth.requireUser, (req, res) => res
 // Upload HTTP complementar: corpo cru + assinatura curta de uso único criada pela sessão autenticada (iniciar_transferencia_imagem)
 router.put('/imagens/transferencias/:id/conteudo', rateLimit('img-put', 30, 60e3), (req, res, next) => { imgx().checkUpload(req.params.id, String(req.query.assinatura || ''), Number(req.get('content-length') || 0)); next(); }, express.raw({ type: () => true, limit: '26mb' }), (req, res) => res.json(imgx().putContent(req.params.id, String(req.query.assinatura || ''), req.body)));
 
+// ---------------- Motor universal de produção fotográfica 2.0 ----------------
+const eng = () => require('../photoengine');
+const prov = () => require('../photoproviders');
+router.get('/producao-fotos/capacidades', (req, res) => res.json(eng().capabilities(baseUrl(req))));
+router.post('/producao-fotos/tarefa', auth.requireAdmin, (req, res) => res.json(eng().nextTask(pctx(req), req.body || {}, baseUrl(req))));
+router.post('/producao-fotos/autorizar', auth.requireAdmin, (req, res) => res.json(eng().authorize(pctx(req), req.body || {})));
+router.post('/producao-fotos/entregar', auth.requireAdmin, wrap(async (req, res) => res.json(await eng().deliver(pctx(req), req.body || {}))));
+router.post('/producao-fotos/arquivo', auth.requireAdmin, wrap(async (req, res) => res.json(await eng().attach(pctx(req), req.body || {}))));
+router.post('/producao-fotos/avaliar-imagem', auth.requireAdmin, (req, res) => res.json(eng().review(pctx(req), req.body || {})));
+router.post('/producao-fotos/publicacao', auth.requireAdmin, (req, res) => res.status(202).json(eng().requestPublish(pctx(req), req.body || {})));
+router.get('/producao-fotos/consulta', auth.requireAdmin, (req, res) => res.json(eng().consult(pctx(req), req.query || {})));
+router.get('/producao-fotos/pendencias', auth.requireAdmin, (req, res) => res.json(eng().listPending(pctx(req), req.query || {})));
+router.post('/producao-fotos/reconciliar', auth.requireAdmin, wrap(async (req, res) => { auth.audit(req, 'fotos.reconciliar'); res.json(await eng().reconcile(pctx(req))); }));
+router.get('/producao-fotos/diagnostico-universal', auth.requireAdmin, wrap(async (req, res) => res.json(await eng().diagnose(pctx(req), baseUrl(req)))));
+router.post('/producao-fotos/anexar', auth.requireAdmin, wrap(async (req, res) => { auth.audit(req, 'fotos.anexar', String(req.body?.codigo_receita || '').slice(0, 16)); res.json(await eng().manualAttach(pctx(req), req.body || {})); }));
+router.post('/producao-fotos/integrado', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.integrado', String(req.body?.fornecedor || '').slice(0, 40)); res.status(202).json(eng().integratedGenerate(pctx(req), req.body || {})); });
+router.get('/producao-fotos/operacoes', auth.requireAdmin, (req, res) => res.json({ items: db.get().prepare(`SELECT id, kind, job_id, attempt_id, provider_id, state, tries, max_tries, error_code, error_message, next_run_at, created_by, created_at, finished_at FROM photo_operations ${req.query.estado ? 'WHERE state = ?' : ''} ORDER BY created_at DESC LIMIT 100`).all(...(req.query.estado ? [String(req.query.estado).slice(0, 20)] : [])) }));
+router.post('/producao-fotos/operacoes/:id/reenviar', auth.requireAdmin, (req, res) => {
+  const d = db.get();
+  const op = d.prepare('SELECT * FROM photo_operations WHERE id = ?').get(String(req.params.id));
+  if (!op) return notFound(res, 'Operação não encontrada');
+  if (op.kind !== 'publicar') return res.status(409).json({ error: 'Só operações de publicação podem ser reenviadas (gerar de novo exigiria nova autorização)', codigo_erro: 'reenvio_nao_permitido' });
+  auth.audit(req, 'fotos.reenviar', op.id);
+  // Se o trabalho foi para revisão manual depois da falha, devolve para "aprovada" (a avaliação e o arquivo continuam valendo)
+  require('../db').tx(() => { const j = d.prepare('SELECT * FROM photo_jobs WHERE id = ?').get(op.job_id); if (j?.state === 'manual_review') require('../photoprod')._internal.move(d, j, 'approved', { actor: req.user.email, attempt: op.attempt_id, detail: 'reenvio pelo administrador' }); }, { immediate: true });
+  res.json(eng().requestPublish(pctx(req), { tentativa_id: op.attempt_id }));
+});
+router.post('/producao-fotos/operacoes/:id/cancelar', auth.requireAdmin, (req, res) => {
+  const n = db.get().prepare("UPDATE photo_operations SET state = 'cancelled', finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND state IN ('queued', 'retry_wait')").run(String(req.params.id)).changes;
+  auth.audit(req, 'fotos.operacao.cancelar', String(req.params.id).slice(0, 40));
+  res.json({ status: n ? 'ok' : 'nada_mudou', cancelada: !!n });
+});
+router.get('/producao-fotos/worker', auth.requireAdmin, (req, res) => res.json(require('../photoworker').state()));
+router.get('/producao-fotos/limites', auth.requireAdmin, (req, res) => res.json({ limites: require('../photoprod').limits(), padrao: require('../photoprod')._internal.LIMIT_DEFAULTS }));
+router.put('/producao-fotos/limites', auth.requireAdmin, (req, res) => {
+  const P = require('../photoprod');
+  const b = req.body || {};
+  const cur = (() => { try { return JSON.parse(db.get().prepare('SELECT data FROM photo_limits WHERE id = 1').get()?.data || '{}'); } catch { return {}; } })();
+  const next = { ...cur };
+  for (const k of Object.keys(P._internal.LIMIT_DEFAULTS)) {
+    if (b[k] === undefined || b[k] === '') continue;
+    const n = Number(b[k]);
+    if (!Number.isFinite(n) || n < 0 || n > 1e9) return res.status(400).json({ error: `${k} inválido`, codigo_erro: 'valor_invalido' });
+    next[k] = n;
+  }
+  if (b.automatico_fornecedor !== undefined) {
+    const id = String(b.automatico_fornecedor || '');
+    if (id && !prov().get(id)) return res.status(400).json({ error: 'Fornecedor inexistente', codigo_erro: 'fornecedor_inexistente' });
+    next.automatico_fornecedor = id;
+  }
+  db.get().prepare("INSERT INTO photo_limits (id, data, updated_by, updated_at) VALUES (1, ?, ?, datetime('now')) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_by = excluded.updated_by, updated_at = excluded.updated_at").run(JSON.stringify(next), req.user.email);
+  auth.audit(req, 'fotos.limites', JSON.stringify(next).slice(0, 200));
+  res.json({ limites: P.limits(), automatico_fornecedor: next.automatico_fornecedor || '' });
+});
+router.get('/producao-fotos/fornecedores', auth.requireAdmin, (req, res) => res.json({ items: prov().list().map((p) => prov().publicView(p, { admin: true })), tipos: prov().KINDS }));
+router.put('/producao-fotos/fornecedores/:id', auth.requireAdmin, (req, res) => {
+  const out = prov().save(pctx(req), String(req.params.id), req.body || {});
+  auth.audit(req, 'fotos.fornecedor', `${out.id}: ${out.ativo ? 'ativo' : 'desativado'}`);
+  res.json(out);
+});
+// Webhook de fornecedor integrado: HMAC-SHA256 + timestamp + nonce (anti-replay); sem sessão (o segredo é a autenticação)
+router.post('/producao-fotos/webhook/:provider', rateLimit('photo-webhook', 120, 60e3), wrap(async (req, res) => {
+  const P = prov();
+  const p = P.verifyWebhook(String(req.params.provider), { timestamp: req.get('x-chef-timestamp'), nonce: req.get('x-chef-nonce'), signature: req.get('x-chef-signature'), raw: req.rawBody });
+  const ad = P.ADAPTERS[p.kind];
+  if (!ad?.webhook) return res.status(404).json({ error: 'Este fornecedor não aceita webhook', codigo_erro: 'webhook_desconhecido' });
+  const w = ad.webhook(req.body || {});
+  const d = db.get();
+  const at = d.prepare("SELECT * FROM photo_generation_attempts WHERE provider_id = ? AND external_ref = ? AND state IN ('authorized', 'generating')").get(p.id, w.externalId);
+  if (!at) return res.json({ status: 'ignorado', motivo: 'pedido desconhecido ou já resolvido' });
+  if (w.pending) return res.json({ status: 'ok', pendente: true });
+  if (w.failed) return res.json({ status: 'ok', registrado: 'falha (o worker confirma pela consulta)' });
+  const buf = await P.materialize(w.image, p, P.secretOf(p.id), 60e3);
+  const out = await eng().ingestProviderImage(at.id, buf, p.id);
+  d.prepare("UPDATE photo_operations SET state = 'done', result = ?, finished_at = datetime('now'), updated_at = datetime('now') WHERE idempotency_key = ? AND state IN ('queued', 'retry_wait')").run(JSON.stringify({ via: 'webhook', sha256: out.sha256 }), `poll_${at.id}`);
+  res.json({ status: 'ok', recebido: true, sha256: out.sha256 });
+}));
+
 router.post('/producao-fotos/recuperar', auth.requireAdmin, (req, res) => res.json({ status: 'ok', ...photo().recover({ actor: req.user.email }) }));
 router.post('/producao-fotos/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.pausar', String(req.body?.motivo || '').slice(0, 200)); res.json(photo().setPaused(pctx(req), true, req.body?.motivo)); });
 router.post('/producao-fotos/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.retomar'); res.json(photo().setPaused(pctx(req), false)); });

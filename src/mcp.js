@@ -127,6 +127,7 @@ TOOLS.push(...require('./mcp-dedupe').TOOLS); // receitas duplicadas: auditoria,
 TOOLS.push(...require('./mcp-links').TOOLS); // links quebrados e redirecionamentos 301
 TOOLS.push(...require('./mcp-photoprod').TOOLS); // controlador de produção fotográfica (fila, limite, avaliação, publicação)
 TOOLS.push(...require('./mcp-transfer').TOOLS); // recebimento universal de imagens (url, base64, fragmentos, upload HTTP)
+TOOLS.push(...require('./mcp-photoengine').TOOLS); // motor universal de produção fotográfica 2.0 (qualquer agente MCP)
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {
@@ -177,7 +178,8 @@ function instructions() {
     + 'Fotos e vídeos: informe um link (https://…) ou o arquivo em base64; links externos de imagem são baixados e otimizados pelo site; vídeos do YouTube/Vimeo/TikTok/Instagram ficam como link. '
     + 'Para fotos grátis, use buscar_fotos_gratis e depois usar_foto_gratis com o objeto "foto" escolhido. '
     + 'Para imagens geradas ou anexadas no ChatGPT, use as ferramentas "_arquivo" (definir_capa_arquivo, adicionar_foto_galeria_arquivo, definir_foto_passo_arquivo, definir_capas_lote) que recebem o arquivo direto; para lotes, comece por preparar_lote_imagens, gere UMA foto fiel por receita (sem montagens, sem texto ou marca na imagem) e envie com o título e a idempotency_key de cada item. '
-    + 'Produção de capas (controlador): obter_status_producao_fotografica → solicitar_proxima_fotografia → gere UMA imagem → concluir_fotografia (arquivo + avaliação) na mesma resposta. Se a execução parar depois da geração, na mensagem seguinte chame obter_trabalho_fotografico_pendente e depois concluir_fotografia com a MESMA imagem (não gere outra). Em dúvida, diagnosticar_producao_fotografica. '
+    + 'Produção de capas por QUALQUER agente (motor 2.0, recomendado): descobrir_capacidades_fotograficas → obter_proxima_tarefa_fotografica (reserva, não consome limite) → autorizar_geracao_fotografica → gere UMA imagem com o prompt_geracao → entregar_fotografia (imagem + avaliação; devolve operacao_id e o servidor publica sozinho, mesmo se você desconectar) → consultar_trabalho_fotografico se quiser o resultado. Em dúvida: diagnosticar_producao_universal. '
+    + 'Fluxo anterior (continua valendo): obter_status_producao_fotografica → solicitar_proxima_fotografia → gere UMA imagem → concluir_fotografia (arquivo + avaliação) na mesma resposta. Se a execução parar depois da geração, na mensagem seguinte chame obter_trabalho_fotografico_pendente e depois concluir_fotografia com a MESMA imagem (não gere outra). Em dúvida, diagnosticar_producao_fotografica. '
     + 'Envio de imagens por qualquer cliente (sem extensões de fornecedor): obter_capacidades_transferencia_imagens; receber_imagem_universal com fonte url ou base64 (até ~1 MB por chamada) ou, para arquivos maiores, iniciar_transferencia_imagem → enviar_fragmento_imagem (≤ 128 KiB, qualquer ordem) → finalizar_transferencia_imagem. O arquivo_id resultante é usado em concluir_fotografia_universal. Receber não publica nem consome autorização. '
     + 'Confirme antes de excluir. Erros vêm com mensagem em português explicando o motivo.';
 }

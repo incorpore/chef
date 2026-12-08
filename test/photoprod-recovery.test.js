@@ -191,10 +191,10 @@ test('interrupção logo após a geração (caso EEV7T8): retomada em outra conv
   // a receita não volta para a fila durante o período de graça
   const other = await solicitar();
   assert.notEqual(other.codigo_receita, s.codigo_receita);
-  // com outra execução ativa, a retomada espera (uma execução por vez)
+  // motor 2.0: outra geração em andamento NÃO bloqueia a retomada (retomar não gera nada; sem bloqueio global)
   const busy = await pendente({ codigo_receita: s.codigo_receita });
-  assert.equal(busy.proxima_acao, 'aguardar');
-  assert.equal(busy.credencial_retomada, null);
+  assert.equal(busy.proxima_acao, 'concluir_fotografia');
+  assert.ok(busy.credencial_retomada);
   assert.equal((await concluir(other, await newImg())).status, 'ok');
   // agora conclui com a imagem gerada na conversa original
   const img = await newImg();
@@ -236,7 +236,7 @@ test('mais de 24 h depois: a tentativa não é mais retomável e a receita volta
   await mcp('recuperar_trabalhos_interrompidos', {});
   const p = await pendente({ codigo_receita: s.codigo_receita });
   assert.equal(p.proxima_acao, 'solicitar_proxima_fotografia');
-  assert.match(p.instrucao, /mais de 24 h/);
+  assert.match(p.instrucao, /expired|mais de 24 h/); // a recuperação expirou: a tentativa sem arquivo não é mais apresentada como retomável
   assert.equal(p.credencial_retomada, null);
   const r = await mcp('concluir_fotografia', { ...ids(s), codigo_receita: s.codigo_receita, hash_conteudo: s.hash_conteudo, idempotency_key: s.chave_idempotencia, arquivo: file(await newImg()), ...AVAL_OK });
   assert.equal(r.status, 'negado');

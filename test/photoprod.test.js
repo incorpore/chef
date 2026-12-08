@@ -129,7 +129,7 @@ test('duas solicitações simultâneas: só uma recebe autorização; a mais pop
   S1 = ok[0];
   assert.equal(S1.codigo_receita, R.a.code, 'a capa existente e a duplicata (fubá) foram puladas');
   assert.equal(db.get().prepare('SELECT state, last_error FROM photo_jobs WHERE recipe_id = ?').get(R.fubaDup.id).state, 'skipped');
-  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'token_autorizacao', 'trabalho_id'].sort());
+  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'prompt_completo', 'prompt_geracao', 'prompt_negativo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'token_autorizacao', 'trabalho_id'].sort());
   assert.ok(S1.ingredientes.length && S1.modo_de_preparo.length && S1.restricoes.some((r) => /colagens/.test(r)));
   assert.equal((await mcp('obter_status_producao_fotografica', {})).tentativas_ultimas_6h, 1, 'a solicitação negada não conta');
 });

@@ -835,7 +835,54 @@ function photoProdPage({ user }) {
       <a class="btn btn-ghost" href="/api/v1/producao-fotos/relatorio.csv" download>${icon('download')} Exportar CSV</a></div></header>
     <section class="panel pp-state" data-pp-state><p>Carregando…</p></section>
     <div class="stats" data-pp-stats></div>
-    <section class="panel"><h2>Como funciona</h2><p>O ChatGPT pede uma receita por vez com <code>solicitar_proxima_fotografia</code> (as mais populares primeiro, sem duplicadas), gera <b>uma</b> imagem, avalia (nota mínima 95/100) e publica com <code>publicar_fotografia_validada</code>. O servidor controla a fila, o limite de <b>5 autorizações a cada 6 horas</b> (janela móvel; toda autorização conta, inclusive as de resultado desconhecido), as reservas, a recuperação e nunca troca uma capa existente. Gerações feitas direto no ChatGPT, fora desse fluxo, não podem ser contadas pelo servidor. A avaliação é um julgamento do agente com visão, não uma garantia matemática de qualidade.</p></section>
+    <section class="panel"><h2>Como funciona</h2><p>Qualquer agente MCP (ChatGPT, Claude, n8n, um script) pede a próxima tarefa com <code>obter_proxima_tarefa_fotografica</code> (recebe o prompt de geração explícito), autoriza com <code>autorizar_geracao_fotografica</code>, gera <b>uma</b> imagem e a entrega com <code>entregar_fotografia</code> (URL, Base64, fragmentos, upload HTTP, arquivo do ChatGPT ou id interno). A partir daí o <b>worker do servidor</b> conclui sozinho — mesmo que o agente se desconecte: guarda o original, aplica a avaliação (nota mínima 95/100, vinculada ao hash do arquivo), marca d'água, WebP e publica em transação. Limite padrão: <b>5 autorizações a cada 6 horas</b> (janela móvel; resultado desconhecido também conta). Nunca troca uma capa existente. Gerações feitas fora desse fluxo não podem ser contadas pelo servidor. A avaliação é um julgamento de quem viu a imagem, não uma garantia matemática de qualidade.</p></section>
+    <section class="panel"><h2>Motor 2.0 — componentes e worker</h2><div class="pp-comp" data-pp-comp><p>Carregando…</p></div>
+      <p class="hint" data-pp-next></p>
+      <div class="pp-actions"><button class="btn btn-ghost btn-sm" data-pp-reconcile>Reconciliar agora</button></div></section>
+    <section class="panel"><h2>Imagens aguardando avaliação</h2><p class="hint">Imagens já guardadas no servidor (com hash confirmado). A avaliação fica vinculada ao arquivo exato; ao aprovar, o worker publica sozinho.</p>
+      <table class="table table-admin pp-table"><thead><tr><th>Prévia</th><th>Receita</th><th>Fornecedor</th><th></th></tr></thead><tbody data-pp-awaiting></tbody></table>
+      <form class="pp-review-form" data-pp-review-form hidden>
+        <h3 data-pp-review-title></h3>
+        <input type="hidden" name="tentativa_id"><input type="hidden" name="sha256_arquivo">
+        <div class="pp-scores">${[['fidelidade', 'Fidelidade à receita', 30], ['realismo', 'Realismo', 25], ['texturas', 'Texturas', 15], ['aparencia_apetitosa', 'Aparência apetitosa', 10], ['iluminacao', 'Iluminação', 10], ['composicao', 'Composição', 5], ['ausencia_artefatos', 'Ausência de artefatos', 5]].map(([k, t, m]) => `<label class="field"><span>${t} (0–${m})</span><input type="number" name="n_${k}" min="0" max="${m}" step="1" required></label>`).join('')}</div>
+        <p>Total: <b data-pp-total>0</b>/100 (mínimo 95)</p>
+        <label class="check"><input type="checkbox" name="fidelidade_confirmada"> Confirmo que a imagem é fiel à receita</label>
+        <fieldset class="pp-hard"><legend>Rejeições obrigatórias</legend>${[['prato_incorreto', 'Prato incorreto'], ['colagem', 'Colagem'], ['montagem', 'Montagem'], ['ingredientes_incompativeis', 'Ingredientes incompatíveis'], ['imagem_repetida', 'Imagem repetida'], ['texto_indesejado', 'Texto indesejado'], ['artefatos_evidentes', 'Artefatos evidentes']].map(([k, t]) => `<label class="check"><input type="checkbox" name="h_${k}"> ${t}</label>`).join('')}</fieldset>
+        <label class="field"><span>Justificativa (o que você viu na imagem)</span><textarea name="justificativa" minlength="20" maxlength="1000" required rows="3"></textarea></label>
+        <div class="pp-actions"><button class="btn btn-primary">Registrar avaliação</button> <button type="button" class="btn btn-ghost" data-pp-review-cancel>Cancelar</button></div>
+      </form></section>
+    <section class="panel"><h2>Anexar foto manualmente</h2><p class="hint">Para receitas publicadas sem capa. Não conta no limite de autorizações. A foto passa pelas mesmas validações (3:2, mínimo 1200 px) e fica aguardando avaliação.</p>
+      <form class="pp-attach" data-pp-attach>
+        <label class="field"><span>Código da receita</span><input name="codigo_receita" required maxlength="16" placeholder="BVTT55"></label>
+        <label class="field"><span>Arquivo (JPEG, PNG ou WebP)</span><input type="file" name="arquivo" accept="image/jpeg,image/png,image/webp" required></label>
+        <div><button class="btn btn-primary">Anexar</button></div>
+      </form></section>
+    <section class="panel"><h2>Operações do worker</h2><table class="table table-admin pp-table"><thead><tr><th>Operação</th><th>Estado</th><th>Tentativas</th><th>Erro</th><th></th></tr></thead><tbody data-pp-ops></tbody></table></section>
+    <section class="panel"><h2>Fornecedores</h2><p class="hint">Nenhum fornecedor pago funciona sem “autorizar custos”, custo máximo por imagem e orçamento. Chaves ficam só no servidor (arquivo protegido) e nunca são exibidas.</p>
+      <table class="table table-admin pp-table"><thead><tr><th>Fornecedor</th><th>Modalidade</th><th>Situação</th><th>Falhas (7 dias)</th><th></th></tr></thead><tbody data-pp-providers></tbody></table>
+      <form class="pp-provider-form" data-pp-provider-form hidden>
+        <h3 data-pp-provider-title></h3><input type="hidden" name="id">
+        <div class="pp-grid">
+          <label class="field"><span>Nome</span><input name="nome" maxlength="80"></label>
+          <label class="field"><span>Endpoint</span><input name="endpoint" maxlength="500" placeholder="https://…"></label>
+          <label class="field"><span>Endpoint de consulta ({id})</span><input name="endpoint_consulta" maxlength="500"></label>
+          <label class="field"><span>Modelo</span><input name="modelo" maxlength="120"></label>
+          <label class="field"><span>Resolução</span><input name="resolucao" maxlength="20"></label>
+          <label class="field"><span>Tempo limite (s)</span><input type="number" name="timeout_s" min="1" max="3600"></label>
+          <label class="field"><span>Custo por imagem (centavos)</span><input type="number" name="custo_por_imagem_centavos" min="0"></label>
+          <label class="field"><span>Custo máximo por imagem (centavos)</span><input type="number" name="custo_maximo_centavos" min="0"></label>
+          <label class="field"><span>Limite próprio (0 = só o global)</span><input type="number" name="limite" min="0"></label>
+          <label class="field"><span>Janela do limite (h)</span><input type="number" name="janela_horas" min="1"></label>
+          <label class="field"><span>Chave da API (deixe vazio para manter)</span><input type="password" name="chave_api" autocomplete="new-password" maxlength="500"></label>
+          <label class="field"><span>Segredo do webhook (deixe vazio para manter)</span><input type="password" name="segredo_webhook" autocomplete="new-password" maxlength="500"></label>
+        </div>
+        <label class="field"><span>Parâmetros (JSON)</span><textarea name="parametros" rows="3" maxlength="20000"></textarea></label>
+        <label class="check"><input type="checkbox" name="ativo"> Ativo</label>
+        <label class="check" data-pp-paid-only><input type="checkbox" name="autorizar_custos"> Autorizo custos deste fornecedor</label>
+        <div class="pp-actions"><button class="btn btn-primary">Salvar fornecedor</button> <button type="button" class="btn btn-ghost" data-pp-provider-cancel>Cancelar</button></div>
+      </form></section>
+    <section class="panel"><h2>Limites e orçamento</h2><p class="hint">Padrão: 5 autorizações por janela móvel de 6 horas. Toda autorização conta, inclusive as de resultado desconhecido (não há devolução). Transferência, avaliação, recuperação e publicação não consomem nada. Valores em centavos; 0 = desligado.</p>
+      <form class="pp-limits pp-grid" data-pp-limits></form></section>
     <section class="panel"><h2>Revisão manual e bloqueados</h2><table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Motivo</th><th></th></tr></thead><tbody data-pp-review></tbody></table></section>
     <section class="panel"><h2>Tentativas</h2><table class="table table-admin pp-table"><thead><tr><th>Prévia</th><th>Receita</th><th>Resultado</th><th>Nota</th><th>Quando</th></tr></thead><tbody data-pp-attempts></tbody></table></section>
     <section class="panel"><h2>Fila</h2><form class="admin-filter" data-pp-filter><select name="estado"><option value="">Todos os estados</option>${['pending', 'retry_wait', 'generation_authorized', 'generating', 'generated', 'approved', 'uploading', 'completed', 'manual_review', 'blocked', 'failed', 'skipped'].map((s) => `<option>${s}</option>`).join('')}</select></form>

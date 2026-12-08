@@ -249,7 +249,136 @@ CREATE INDEX IF NOT EXISTS idx_image_transfer_events ON image_transfer_events(ev
       d.exec('DROP TABLE IF EXISTS image_transfer_chunks; DROP TABLE IF EXISTS image_transfers; DROP TABLE IF EXISTS image_files; DROP TABLE IF EXISTS image_transfer_events;');
     },
   },
+  {
+    id: '2026_12_photo_engine',
+    description: 'Motor universal de produção fotográfica 2.0 (fornecedores, fila persistente, worker, limites configuráveis, reservas sem autorização)',
+    backup: true, // cópia completa do banco antes (data/backups/)
+    up(d) {
+      const add = (table, col, def) => { if (!d.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); };
+      add('photo_jobs', 'pending_attempt_id', 'TEXT'); // tentativa reservada (ainda sem autorização de geração)
+      add('photo_jobs', 'provider_id', "TEXT NOT NULL DEFAULT 'mcp_externo'");
+      add('photo_jobs', 'reserved_by', 'INTEGER');
+      add('photo_generation_attempts', 'provider_id', "TEXT NOT NULL DEFAULT 'mcp_externo'");
+      add('photo_generation_attempts', 'user_id', 'INTEGER');
+      add('photo_generation_attempts', 'counts_limit', 'INTEGER NOT NULL DEFAULT 1'); // anexo manual do painel não é geração
+      add('photo_generation_attempts', 'cost_cents', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_generation_attempts', 'external_ref', "TEXT NOT NULL DEFAULT ''"); // id do pedido no fornecedor (modo integrado)
+      add('photo_quality_reviews', 'file_sha256', "TEXT NOT NULL DEFAULT ''"); // avaliação vinculada ao arquivo exato
+      d.exec(`
+CREATE TABLE IF NOT EXISTS photo_limits (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  data TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS photo_providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,                        -- mcp_externo · manual · openai_compativel · google_imagen · comfyui · http_generico
+  mode TEXT NOT NULL,                        -- externo · integrado · manual
+  enabled INTEGER NOT NULL DEFAULT 0,
+  paid INTEGER NOT NULL DEFAULT 0,
+  cost_authorized INTEGER NOT NULL DEFAULT 0, -- autorização explícita do administrador para gerar custo
+  cost_cents INTEGER NOT NULL DEFAULT 0,      -- custo estimado por imagem
+  config TEXT NOT NULL DEFAULT '{}',          -- endpoint, modelo, formatos, resolução, parâmetros, timeout, tentativas… (sem segredos)
+  limits TEXT NOT NULL DEFAULT '{}',
+  builtin INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS photo_operations (
+  id TEXT PRIMARY KEY,                       -- op_…
+  kind TEXT NOT NULL,                        -- publicar · gerar · consultar
+  job_id TEXT NOT NULL DEFAULT '',
+  attempt_id TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL DEFAULT 'queued',      -- queued · running · retry_wait · done · failed · cancelled
+  payload TEXT NOT NULL DEFAULT '{}',
+  result TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  tries INTEGER NOT NULL DEFAULT 0,
+  max_tries INTEGER NOT NULL DEFAULT 5,
+  next_run_at TEXT NOT NULL DEFAULT (datetime('now')),
+  deadline_at TEXT,
+  lease_owner TEXT NOT NULL DEFAULT '',
+  lease_until TEXT,
+  heartbeat_at TEXT,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_photo_ops_due ON photo_operations(state, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_photo_ops_job ON photo_operations(job_id, state);
+CREATE TABLE IF NOT EXISTS photo_worker (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  owner TEXT NOT NULL DEFAULT '',
+  started_at TEXT,
+  heartbeat_at TEXT,
+  processed INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO photo_worker (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS photo_webhook_nonces (
+  provider_id TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (provider_id, nonce)
+);`);
+      // Fornecedores: os dois que já existem na prática ficam ativos; os integrados entram DESLIGADOS (nada pago é ativado sozinho)
+      const P = [
+        ['mcp_externo', 'Agente MCP externo (ChatGPT, Claude, Gemini, n8n…)', 'mcp_externo', 'externo', 1, 0, {}],
+        ['manual', 'Anexo manual pelo painel', 'manual', 'manual', 1, 0, {}],
+        ['openai', 'OpenAI Images (API paga)', 'openai_compativel', 'integrado', 0, 1, { endpoint: 'https://api.openai.com/v1/images/generations', modelo: 'gpt-image-1', resolucao: '1536x1024', timeout_s: 180, tentativas: 1 }],
+        ['google', 'Google Imagen (API paga)', 'google_imagen', 'integrado', 0, 1, { endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict', proporcao: '16:9', timeout_s: 180, tentativas: 1 }],
+        ['comfyui', 'ComfyUI local', 'comfyui', 'integrado', 0, 0, { endpoint: 'http://comfyui:8188', timeout_s: 600, consulta: true, intervalo_consulta_s: 5 }],
+        ['http_generico', 'Serviço HTTP personalizado', 'http_generico', 'integrado', 0, 0, { timeout_s: 120 }],
+      ];
+      for (const [id, name, kind, mode, enabled, paid, cfg] of P) {
+        d.prepare('INSERT OR IGNORE INTO photo_providers (id, name, kind, mode, enabled, paid, config, builtin) VALUES (?, ?, ?, ?, ?, ?, ?, 1)').run(id, name, kind, mode, enabled, paid, JSON.stringify(cfg));
+      }
+      // Tentativas antigas: autor da autorização não era registrado; anexos/legado seguem contando como antes (nenhum saldo muda)
+      // Trabalhos que "falharam" SÓ porque o gerador nem começou (sem imagem, sem arquivo): o estado real é "nenhuma imagem existe".
+      // Registra isso, preserva todo o histórico e devolve a receita à fila (sem criar autorização nenhuma). Ex.: BVTT55.
+      const NOT_STARTED = ['GERACAO_NAO_INICIADA', 'GERADOR_NAO_INVOCADO', 'geracao_nao_iniciada', 'recusa_gerador'];
+      for (const j of d.prepare("SELECT j.* FROM photo_jobs j JOIN recipes r ON r.id = j.recipe_id WHERE j.state = 'failed' AND r.status = 'published' AND (r.cover IS NULL OR r.cover = '')").all()) {
+        const atts = d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ?').all(j.id);
+        if (!atts.length) continue;
+        const noImage = atts.every((x) => !x.file_sha256 && !x.file_id && (NOT_STARTED.includes(x.error_code) || (['unknown', 'expired'].includes(x.state) && x.error_code === 'reserva_expirada')));
+        if (!noImage) continue;
+        const notStarted = atts.filter((x) => NOT_STARTED.includes(x.error_code)).length;
+        const unknown = atts.length - notStarted;
+        if (d.prepare("SELECT 1 FROM photo_jobs WHERE recipe_id = ? AND state NOT IN ('completed', 'failed', 'skipped') AND id != ?").get(j.recipe_id, j.id)) continue;
+        d.prepare("UPDATE photo_jobs SET state = 'pending', attempts = ?, next_attempt_at = NULL, last_error = 'sem_arquivo_recuperavel', reservation_token_hash = NULL, reserved_until = NULL, updated_at = datetime('now') WHERE id = ?").run(unknown, j.id);
+        d.prepare("UPDATE photo_generation_attempts SET state = 'expired', updated_at = datetime('now') WHERE job_id = ? AND state = 'unknown' AND authorized_at < datetime('now', '-24 hours')").run(j.id);
+        d.prepare("INSERT INTO photo_audit_logs (job_id, event, from_state, to_state, detail, actor) VALUES (?, 'migracao.sem_arquivo', 'failed', 'pending', ?, 'migração 2.0')")
+          .run(j.id, `#${j.recipe_code}: nenhuma imagem existe (${notStarted} geração(ões) não iniciada(s) por falta de prompt explícito, ${unknown} de resultado desconhecido já expirada(s)); sem arquivo recuperável. Histórico e autorizações preservados (nada devolvido); receita volta à fila sem bloquear o catálogo.`);
+      }
+    },
+    down(d) {
+      d.exec('DROP TABLE IF EXISTS photo_webhook_nonces; DROP TABLE IF EXISTS photo_worker; DROP TABLE IF EXISTS photo_operations; DROP TABLE IF EXISTS photo_providers; DROP TABLE IF EXISTS photo_limits;');
+    },
+  },
 ];
+
+/** Cópia completa e consistente do banco antes de uma migração marcada com backup (fora da transação). */
+function backup(d, id) {
+  const file = d.prepare('PRAGMA database_list').all().find((x) => x.name === 'main')?.file;
+  if (!file) return null; // banco em memória (testes)
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const dir = path.join(path.dirname(file), 'backups');
+  fs.mkdirSync(dir, { recursive: true });
+  const out = path.join(dir, `antes-${id}-${new Date().toISOString().replace(/[:.]/g, '-')}.sqlite`);
+  d.exec(`VACUUM INTO '${out.replace(/'/g, "''")}'`);
+  try { fs.chmodSync(out, 0o600); } catch { /* sem chmod */ }
+  console.log(`💾 Backup do banco antes da migração ${id}: ${out}`);
+  return out;
+}
 
 function ensure(d) {
   d.exec("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL DEFAULT (datetime('now')))");
@@ -259,6 +388,7 @@ function up(d) {
   const done = new Set(d.prepare('SELECT id FROM schema_migrations').all().map((r) => r.id));
   for (const m of MIGRATIONS) {
     if (done.has(m.id)) continue;
+    if (m.backup && done.size) backup(d, m.id); // banco já existente: guarda uma cópia antes de alterar
     d.exec('BEGIN IMMEDIATE');
     try {
       m.up(d);
@@ -286,4 +416,4 @@ function down(d, id) {
 }
 const status = (d) => { ensure(d); const done = new Map(d.prepare('SELECT id, applied_at FROM schema_migrations').all().map((r) => [r.id, r.applied_at])); return MIGRATIONS.map((m) => ({ id: m.id, description: m.description, applied_at: done.get(m.id) || null })); };
 
-module.exports = { up, down, status, MIGRATIONS };
+module.exports = { up, down, status, backup, MIGRATIONS };
