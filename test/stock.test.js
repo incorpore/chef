@@ -108,7 +108,7 @@ test.before(async () => {
   r2 = await mk('Pudim de leite');
   await mk('Receita nada encontrada');
 });
-test.after(() => { server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('sem chave: tela orienta e a busca responde com mensagem clara; só admin acessa', async () => {
   const st = await admin.req('GET', '/api/v1/fotos/status');

@@ -1,12 +1,13 @@
 'use strict';
 /**
- * MCP: motor universal de produção fotográfica 2.0 (Universal MCP Gateway).
- * Só JSON Schema padrão; openai/fileParams é um extra opcional (parâmetro "arquivo" de entregar_fotografia).
- * Todas as ferramentas chamam a API REST (/api/v1/producao-fotos/*), onde ficam estado, limites, segurança e idempotência.
+ * MCP — Universal Image Production Engine 2.0 (ferramentas universais, JSON Schema puro).
+ * Funcionam em qualquer cliente MCP; o parâmetro "arquivo" (openai/fileParams) é um extra opcional para o ChatGPT.
+ * Todas chamam a API REST (/api/v1/producao-fotos/v2/*), onde ficam as regras, limites, idempotência e auditoria.
  *
- * Fluxo universal (qualquer agente com ferramentas MCP):
- *   obter_proxima_tarefa_fotografica → autorizar_geracao_fotografica → gere UMA imagem → entregar_fotografia
- *   (o servidor publica sozinho; consultar_trabalho_fotografico mostra o resultado quando quiser)
+ * Fluxo recomendado (modo externo):
+ *   descobrir_capacidades_fotograficas → obter_proxima_tarefa_fotografica → autorizar_geracao_fotografica
+ *   → (gere UMA imagem no seu gerador) → entregar_fotografia → consultar_trabalho_fotografico
+ * Depois da entrega, o worker do servidor conclui sozinho: o cliente pode desconectar.
  */
 const { OPENAI_FILE } = require('./mcp-files');
 const { FONTE } = require('./mcp-transfer');
@@ -16,81 +17,81 @@ const int = (description, extra = {}) => ({ type: 'integer', description, ...ext
 const bool = (description) => ({ type: 'boolean', description });
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const KEY = { idempotency_key: str('Chave única desta operação (8–200 caracteres: letras, números, . _ - :). Repetir com a mesma chave não duplica nada.') };
+const IDS = { trabalho_id: str('ID do trabalho (pj_…)'), tentativa_id: str('ID da tentativa (pa_…)'), credencial: str('Credencial recebida em obter_proxima_tarefa_fotografica') };
 const NOTAS = { type: 'object', properties: { fidelidade: int('0–30'), realismo: int('0–25'), texturas: int('0–15'), aparencia_apetitosa: int('0–10'), iluminacao: int('0–10'), composicao: int('0–5'), ausencia_artefatos: int('0–5') }, required: ['fidelidade', 'realismo', 'texturas', 'aparencia_apetitosa', 'iluminacao', 'composicao', 'ausencia_artefatos'], additionalProperties: false };
 const HARD = { type: 'object', description: 'Marque true no que você viu na imagem', properties: { prato_incorreto: bool(''), colagem: bool(''), montagem: bool(''), ingredientes_incompativeis: bool(''), imagem_repetida: bool(''), texto_indesejado: bool(''), artefatos_evidentes: bool('') }, additionalProperties: false };
-const REVIEW = { notas: NOTAS, nota_total: int('Soma das notas (0–100)'), fidelidade_confirmada: bool('A imagem mostra exatamente o prato da receita, com ingredientes compatíveis'), rejeicoes_obrigatorias: HARD, justificativa: str('O que foi visto na imagem (mín. 20 caracteres)') };
-const REVIEW_REQ = ['notas', 'nota_total', 'fidelidade_confirmada', 'justificativa'];
-const CRED = { trabalho_id: str('ID do trabalho (pj_…)'), tentativa_id: str('ID da tentativa (pa_…)'), credencial: str('Credencial recebida em obter_proxima_tarefa_fotografica (ou token_autorizacao/credencial_retomada das ferramentas antigas)') };
-const CLIENTE = { cliente: { type: 'object', description: 'Opcional: quem está enviando (registrado como DECLARADO)', properties: { cliente: str('ex.: claude-code, codex, gemini, n8n'), fornecedor: str('ex.: anthropic, openai, google, local'), modelo: str('opcional'), versao: str('opcional') }, additionalProperties: false } };
-const KEY = { idempotency_key: str('Chave única desta operação (8–200 caracteres). Repetir com a mesma chave não duplica nada.') };
+const REVIEW_PROPS = { notas: NOTAS, nota_total: int('Soma das notas (0–100)'), fidelidade_confirmada: bool('A imagem mostra exatamente o prato da receita, com ingredientes compatíveis'), rejeicoes_obrigatorias: HARD, justificativa: str('O que foi visto na imagem (mín. 20 caracteres)') };
+const AVALIACAO = { type: 'object', description: 'Sua avaliação visual da imagem entregue (opcional: sem ela, o trabalho aguarda um avaliador e não é publicado)', properties: { ...REVIEW_PROPS, resultado: str('aprovada ou rejeitada (opcional: o servidor deduz pelas regras)', { enum: ['aprovada', 'rejeitada'] }) }, required: ['notas', 'nota_total', 'fidelidade_confirmada', 'justificativa'], additionalProperties: false };
+
 const safe = (fn) => async (a, call, ctx) => {
   try { return await fn(a, call, ctx); } catch (e) {
     const { error, ...rest } = e.data || {};
     return { status: 'negado', erro: error || e.message, codigo_http: e.status || 500, ...rest };
   }
 };
-const q = (a, keys) => new URLSearchParams(Object.fromEntries(keys.filter((k) => a[k] !== undefined && a[k] !== null && a[k] !== '').map((k) => [k, String(a[k])]))).toString();
+const V2 = '/producao-fotos/v2';
 
 const TOOLS = [
-  ['descobrir_capacidades_fotograficas', 'public', 'Capacidades da produção fotográfica',
-    'Comece por aqui. Modos de produção (externo, integrado, manual), fluxo recomendado, modalidades de envio de imagem (url, base64, fragmentos MCP, upload HTTP, arquivo_id, arquivo nativo do ChatGPT), formatos, limites, versões, padrão de qualidade, estados, fornecedores ativos e exemplos.',
+  ['descobrir_capacidades_fotograficas', 'admin', 'Descobrir capacidades fotográficas',
+    'Comece por aqui. Modalidades de envio de imagem (base64, url, fragmentos, upload HTTP, arquivo_id, arquivo nativo do ChatGPT), formatos, limites de arquivo e de produção, estados, modos (externo, integrado, manual), critérios de qualidade, versões, capacidades opcionais e exemplos.',
     { type: 'object', properties: {}, additionalProperties: false }, READ,
-    safe(async (a, call) => call('GET', '/producao-fotos/capacidades')), { structured: true }],
+    safe(async (a, call) => call('GET', `${V2}/capacidades`)), { structured: true }],
 
   ['obter_proxima_tarefa_fotografica', 'admin', 'Obter próxima tarefa fotográfica',
-    'Reserva UMA receita sem foto (a mais popular, sem duplicadas) e devolve tudo para gerar a foto: trabalho_id, tentativa_id, código, título, ingredientes, preparo, descrição fotográfica, prompt_geracao (explícito, pronto para qualquer gerador), prompt_negativo, hash do conteúdo, credencial, prazo, modalidades de envio e chave de idempotência. RESERVAR NÃO CONSOME o limite: antes de gerar, chame autorizar_geracao_fotografica. A reserva não depende desta sessão (pode continuar em outra conversa).',
-    { type: 'object', properties: { ...KEY }, required: ['idempotency_key'], additionalProperties: false },
-    WRITE, safe(async (a, call) => ({ status: 'ok', ...(await call('POST', '/producao-fotos/tarefa', a)) })), { structured: true }],
+    'Reserva UMA receita (a mais popular sem foto, sem duplicadas) e devolve trabalho_id, tentativa_id, código, título, ingredientes, preparo, descrição fotográfica, prompt de geração independente do fornecedor, prompt negativo, hash do conteúdo, credencial, prazo, modalidades de envio e chave de idempotência. A reserva NÃO autoriza gerar e NÃO consome o limite: chame autorizar_geracao_fotografica antes de gerar. Não depende desta sessão: outra conversa ou cliente pode continuar com a credencial.',
+    { type: 'object', properties: { ...KEY, fornecedor: str('Opcional: id do fornecedor (padrão mcp-externo; ChatGPT: chatgpt)') }, required: ['idempotency_key'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', `${V2}/tarefa`, a)), { structured: true }],
 
   ['autorizar_geracao_fotografica', 'admin', 'Autorizar geração fotográfica',
-    'Autoriza atomicamente UMA geração para a tarefa reservada (conta 1 no limite: 5 autorizações em qualquer janela móvel de 6 h, além de limites por fornecedor/conta/orçamento, se configurados). Repetir para a mesma tentativa NÃO autoriza de novo nem conta outra vez. Nega com o motivo e a próxima disponibilidade se o limite estiver esgotado.',
-    { type: 'object', properties: { ...CRED, fornecedor: str('Opcional: fornecedor que vai gerar (padrão mcp_externo = você mesmo)') }, required: ['trabalho_id', 'tentativa_id', 'credencial'], additionalProperties: false },
-    WRITE, safe(async (a, call) => call('POST', '/producao-fotos/autorizar', a)), { structured: true }],
+    'Autoriza, de forma atômica, UMA geração para a tentativa reservada, respeitando o limite global (padrão 5 em 6 h, janela móvel), o do fornecedor, por conta, intervalo mínimo e orçamento. Nunca autoriza duas vezes a mesma tentativa (repetir devolve a mesma autorização). Depois: gere UMA imagem e entregue com entregar_fotografia.',
+    { type: 'object', properties: { ...IDS, fornecedor: str('Opcional: id do fornecedor que vai gerar'), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'credencial', 'idempotency_key'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', `${V2}/autorizar`, a)), { structured: true }],
 
   ['entregar_fotografia', 'admin', 'Entregar fotografia (receber, avaliar e enfileirar publicação)',
-    'Ferramenta preferencial depois de gerar a imagem. Em UMA chamada: recebe o arquivo por qualquer modalidade (fonte url/base64, arquivo_id "img_…" de receber_imagem_universal/finalizar_transferencia_imagem, ou "arquivo" nativo do ChatGPT), guarda os bytes com SHA-256, registra a sua avaliação vinculada a esse arquivo e enfileira a publicação. Devolve NA HORA um operacao_id: o servidor publica sozinho (marca-d\'água, WebP 1536×1024, capa só se vazia), mesmo que você desconecte. Sem avaliação, a imagem fica guardada aguardando avaliação. Reenviar o mesmo arquivo não consome autorização. Se a execução anterior parou depois de gerar, entregue a MESMA imagem (não gere outra).',
+    'Ferramenta preferencial quando você já tem a imagem gerada. Em UMA chamada: recebe a imagem (fonte base64/url, arquivo_id de uma transferência ou, no ChatGPT, o parâmetro nativo "arquivo"), persiste os bytes, registra a sua avaliação vinculada ao SHA-256 do arquivo e, se aprovada (nota ≥ 95, fidelidade confirmada, nenhuma rejeição obrigatória), enfileira a publicação. Devolve na hora o estado e o operacao_id: o worker do servidor aplica a marca-d\'água, converte para WebP 1536×1024 e publica mesmo que você desconecte. Sem avaliação, a imagem fica guardada aguardando avaliador. Reenviar a mesma imagem não consome autorização.',
     { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: {
-      ...CRED,
-      fonte: FONTE,
-      arquivo_id: str('Arquivo interno img_… (de receber_imagem_universal ou finalizar_transferencia_imagem)'),
-      arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Em outros clientes use fonte ou arquivo_id.' },
-      avaliacao: { type: 'object', description: 'Sua avaliação visual DESTA imagem (aprovação exige nota ≥ 95, fidelidade confirmada e nenhuma rejeição obrigatória)', properties: { ...REVIEW, resultado: str('Opcional: aprovada ou rejeitada (o servidor confere com as notas)', { enum: ['aprovada', 'rejeitada'] }) }, required: REVIEW_REQ, additionalProperties: false },
-      publicar: bool('true (padrão): enfileira a publicação se aprovada'),
-      aguardar_s: int('Opcional: esperar até N segundos (máx. 25) pelo resultado da publicação', { minimum: 0, maximum: 25 }),
-      ...CLIENTE,
-    }, required: ['trabalho_id', 'tentativa_id', 'credencial'], additionalProperties: false },
-    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    safe(async (a, call) => call('POST', '/producao-fotos/entregar', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
+      ...IDS, fonte: FONTE, arquivo_id: str('Arquivo interno img_… (de receber_imagem_universal ou finalizar_transferencia_imagem)'), arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Outros clientes: use fonte ou arquivo_id.' },
+      avaliacao: AVALIACAO, publicar: bool('Padrão true: enfileira a publicação se aprovada'), autorizar_se_necessario: bool('Se a reserva ainda não foi autorizada e a imagem JÁ existe, autoriza agora (conta no limite)'),
+      cliente: { type: 'object', description: 'Opcional: quem envia (registrado como declarado)', properties: { cliente: str(''), fornecedor: str(''), modelo: str(''), versao: str('') }, additionalProperties: false },
+      ...KEY,
+    }, required: ['trabalho_id', 'tentativa_id', 'credencial', 'idempotency_key'], additionalProperties: false },
+    { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', `${V2}/entregar`, a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
 
-  ['registrar_avaliacao_imagem', 'admin', 'Registrar avaliação da imagem',
-    'Avaliação visual vinculada ao arquivo EXATO recebido (informe o sha256_arquivo devolvido no recebimento). Pode ser feita por outro agente ou pessoa autorizada, depois. Notas: fidelidade 0–30, realismo 0–25, texturas 0–15, aparencia_apetitosa 0–10, iluminacao 0–10, composicao 0–5, ausencia_artefatos 0–5. Aprovação exige ≥ 95, fidelidade confirmada e nenhuma rejeição obrigatória. Seja honesto: é um julgamento qualitativo; o servidor recusa aprovações incoerentes.',
-    { type: 'object', properties: { tentativa_id: str('ID da tentativa'), sha256_arquivo: str('SHA-256 do arquivo avaliado (64 hex)'), ...REVIEW, resultado: str('Opcional: aprovada ou rejeitada', { enum: ['aprovada', 'rejeitada'] }), solicitar_publicacao: bool('true: se aprovada, já enfileira a publicação') }, required: ['tentativa_id', 'sha256_arquivo', ...REVIEW_REQ], additionalProperties: false },
-    WRITE, safe(async (a, call) => call('POST', '/producao-fotos/avaliar-imagem', a)), { structured: true }],
+  ['registrar_avaliacao_imagem', 'admin', 'Registrar avaliação de imagem',
+    'Registra a avaliação visual do arquivo EXATO recebido (informe o arquivo_sha256 devolvido no recebimento). Notas: fidelidade 0–30, realismo 0–25, texturas 0–15, aparencia_apetitosa 0–10, iluminacao 0–10, composicao 0–5, ausencia_artefatos 0–5. Aprovação exige nota ≥ 95, fidelidade confirmada e nenhuma rejeição obrigatória. Pode ser feita por outro agente autorizado (sem credencial: fica registrada como avaliador independente). Seja honesto: é um julgamento qualitativo.',
+    { type: 'object', properties: { trabalho_id: IDS.trabalho_id, tentativa_id: IDS.tentativa_id, credencial: str('Opcional: credencial do trabalho (sem ela, avaliação independente)'), arquivo_sha256: str('SHA-256 do arquivo avaliado (64 hex)'), ...REVIEW_PROPS, resultado: str('aprovada ou rejeitada', { enum: ['aprovada', 'rejeitada'] }), ...KEY }, required: ['trabalho_id', 'tentativa_id', 'arquivo_sha256', 'notas', 'nota_total', 'fidelidade_confirmada', 'justificativa', 'idempotency_key'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', `${V2}/avaliacao`, a)), { structured: true }],
 
-  ['solicitar_publicacao_imagem', 'admin', 'Solicitar publicação da imagem',
-    'Autoriza o worker do servidor a publicar a imagem aprovada desta tentativa e devolve na hora um operacao_id persistente. Não é preciso ficar conectado. Repetir devolve a mesma operação.',
-    { type: 'object', properties: { tentativa_id: str('ID da tentativa aprovada') }, required: ['tentativa_id'], additionalProperties: false },
-    WRITE, safe(async (a, call) => call('POST', '/producao-fotos/publicacao', a)), { structured: true }],
+  ['solicitar_publicacao_imagem', 'admin', 'Solicitar publicação de imagem',
+    'Autoriza o worker interno a publicar a imagem aprovada desta tentativa. Devolve imediatamente um operacao_id persistente; não é preciso ficar conectado. Repetir não publica de novo.',
+    { type: 'object', properties: { trabalho_id: IDS.trabalho_id, tentativa_id: IDS.tentativa_id, credencial: str('Opcional'), idempotency_key: str('Opcional: padrão é a chave de publicação da tentativa') }, required: ['trabalho_id', 'tentativa_id'], additionalProperties: false },
+    WRITE, safe(async (a, call) => call('POST', `${V2}/publicar`, a)), { structured: true }],
 
   ['consultar_trabalho_fotografico', 'admin', 'Consultar trabalho fotográfico',
-    'Estado universal, progresso, arquivo recebido (SHA-256, modalidade), avaliação, operações da fila, erros, próxima ação, resultado da publicação e histórico. Informe UM: operacao_id, trabalho_id, tentativa_id ou codigo_receita. Respeite consultar_novamente_em_s (consultas repetidas sem progresso recebem aviso).',
-    { type: 'object', properties: { operacao_id: str('op_…'), trabalho_id: str('pj_…'), tentativa_id: str('pa_…'), codigo_receita: str('ex.: BVTT55') }, additionalProperties: false },
-    READ, safe(async (a, call) => call('GET', `/producao-fotos/consulta?${q(a, ['operacao_id', 'trabalho_id', 'tentativa_id', 'codigo_receita'])}`)), { structured: true }],
+    'Estado universal (queued, reserved, authorized, generating, awaiting_upload, generation_unknown, receiving, awaiting_review, approved, processing, publishing, published, rejected, retry_wait, failed, expired, cancelled, manual_review), progresso, arquivo recebido, avaliação, operação do worker, erros, próxima ação e resultado da publicação. Informe trabalho_id, operacao_id ou codigo_receita.',
+    { type: 'object', properties: { trabalho_id: str('Opcional'), operacao_id: str('Opcional (op_…)'), codigo_receita: str('Opcional') }, additionalProperties: false }, READ,
+    safe(async (a, call) => call('POST', `${V2}/consulta`, a)), { structured: true }],
 
   ['listar_trabalhos_pendentes', 'admin', 'Listar trabalhos pendentes',
-    'Trabalhos agrupados pelo que falta: aguardando_autorizacao, aguardando_arquivo, aguardando_avaliacao, aguardando_publicacao, processando, revisao, nova_tentativa (e o tamanho da fila).',
-    { type: 'object', properties: { categoria: str('Opcional: só uma categoria', { enum: ['aguardando_autorizacao', 'aguardando_arquivo', 'aguardando_avaliacao', 'aguardando_publicacao', 'processando', 'revisao', 'nova_tentativa'] }), limite: int('Máximo por categoria (padrão 50)', { minimum: 1, maximum: 200 }) }, additionalProperties: false },
-    READ, safe(async (a, call) => call('GET', `/producao-fotos/pendencias?${q(a, ['categoria', 'limite'])}`)), { structured: true }],
+    'Trabalhos que aguardam autorização, geração, arquivo, avaliação, processamento, publicação, nova tentativa ou revisão, com contagem por grupo. Filtre por estado universal ou por grupo (aguardando_arquivo, aguardando_avaliacao, processando, publicando, revisao, nova_tentativa…).',
+    { type: 'object', properties: { estado: str('Opcional: estado universal ou grupo'), limite: int('Padrão 50', { minimum: 1, maximum: 200 }) }, additionalProperties: false }, READ,
+    safe(async (a, call) => call('POST', `${V2}/pendentes`, a)), { structured: true }],
 
   ['reconciliar_trabalhos_fotograficos', 'admin', 'Reconciliar trabalhos fotográficos',
-    'Recupera trabalhos interrompidos e reconcilia operações parcialmente concluídas: reservas vencidas, publicações interrompidas (concluídas a partir do arquivo guardado, nunca duplicadas), leases vencidos da fila, arquivos perdidos e temporários expirados. Não autoriza gerações nem devolve saldo.',
+    'Recupera trabalhos interrompidos e reconcilia operações parcialmente concluídas: reservas vencidas, publicações pela metade (nunca publica duas vezes), operações do worker com lease vencido, operações de trabalhos encerrados e tentativas cujo arquivo nunca chegou dentro do prazo de recuperação. Não devolve saldo de geração e não cria autorização.',
     { type: 'object', properties: {}, additionalProperties: false }, WRITE,
-    safe(async (a, call) => call('POST', '/producao-fotos/reconciliar', {})), { structured: true }],
+    safe(async (a, call) => call('POST', `${V2}/reconciliar`, {})), { structured: true }],
 
-  ['diagnosticar_producao_universal', 'admin', 'Diagnóstico da produção universal',
-    'Diagnóstico por componente (gateway MCP, fornecedores, fila persistente, ingestão, armazenamento, validação, worker, publicação, recuperação, monitoramento), limites, trabalhos por estado universal, operações com falha ou presas e a próxima ação recomendada. Não mostra credenciais.',
+  ['diagnosticar_producao_universal', 'admin', 'Diagnosticar produção (universal)',
+    'Diagnóstico por componente: gateway MCP, registro de fornecedores (limites, falhas, credencial configurada — sem mostrar valores), fila persistente, recebimento e transferências, armazenamento, qualidade, worker (heartbeat, leases), publicação transacional, recuperação, monitoramento e limites, com a próxima ação recomendada.',
     { type: 'object', properties: {}, additionalProperties: false }, READ,
-    safe(async (a, call) => call('GET', '/producao-fotos/diagnostico-universal')), { structured: true }],
+    safe(async (a, call) => call('GET', `${V2}/diagnostico`)), { structured: true }],
+
+  ['gerar_com_fornecedor', 'admin', 'Gerar com fornecedor (modo integrado)',
+    'Modo integrado: reserva a próxima receita, autoriza UMA geração e pede a imagem a um fornecedor configurado pelo administrador (integração direta). O worker acompanha por consulta ou webhook e guarda a imagem; depois ela aguarda avaliação. Fornecedores pagos só funcionam se o administrador autorizou explicitamente.',
+    { type: 'object', properties: { fornecedor: str('id do fornecedor (modo integrado)'), ...KEY }, required: ['fornecedor', 'idempotency_key'], additionalProperties: false },
+    { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', `${V2}/gerar`, a)), { structured: true }],
 ];
 
 module.exports = { TOOLS };

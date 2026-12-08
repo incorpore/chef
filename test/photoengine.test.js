@@ -1,9 +1,8 @@
 'use strict';
 /**
- * Motor universal de produção fotográfica 2.0 — testes de resistência (servidor HTTP real + MCP JSON-RPC real).
- * O "agente" é um cliente MCP GENÉRICO: só JSON-RPC e JSON Schema, sem openai/fileParams (fonte base64/url, fragmentos, arquivo_id).
- * Fornecedores integrados são servidores HTTP locais falsos (nenhuma API externa ou paga é chamada).
- * O worker é acionado explicitamente (kick) para ser determinístico; um cenário usa o laço automático (start).
+ * Universal Image Production Engine 2.0 — testes de resistência (os 20 cenários da especificação) com um cliente MCP
+ * GENÉRICO: só JSON-RPC tools/call, sem openai/fileParams (imagens por Base64, fragmentos e URL).
+ * O worker roda de verdade (setTimeout no mesmo processo); "reinício" = fechar e reabrir o banco + reconciliação.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,595 +19,436 @@ process.env.UPLOADS_DIR = path.join(tmp, 'uploads');
 process.env.RATE_LIMIT = 'off';
 process.env.PAGE_CACHE_SECONDS = '0';
 process.env.IMPORT_ALLOW_PRIVATE = '1';
-process.env.PHOTO_WORKER_TICK_MS = '50';
+process.env.PROV_TEST_KEY = 'segredo-do-fornecedor';
+process.env.PROV_WEBHOOK_SECRET = 'segredo-webhook-123';
 
 const db = require('../src/db');
 const auth = require('../src/auth');
 const recipes = require('../src/recipes');
 const prod = require('../src/photoprod');
-const W = require('../src/photoworker');
-const migrations = require('../src/migrations');
+const engine = require('../src/photoengine');
+const pcfg = require('../src/photoconfig');
 const { createApp } = require('../src/app');
 
-let server; let fake; let base; let F; let adminKey; let admin2Key; let adminId; let id = 0; let offset = 0; let seed = 500;
-const files = {}; // servidor falso: /files/<nome>
-const fakeRoutes = {}; // servidor falso: rotas de fornecedores
+const DBFILE = path.join(tmp, 'chef-engine.db');
+let server; let fake; let base; let F; let adminKey; let adminId;
+let id = 0; let offset = 0; let seed = 100;
+const R = {};
+const provHits = { auth: [], polls: 0 };
 
-const photo = (s, w = 1536, h = 1024) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="100%" height="100%" fill="hsl(${(s * 47) % 360},60%,${30 + (s % 5) * 8}%)"/><circle cx="${(s * 97) % w}" cy="${(s * 61) % h}" r="${200 + (s % 7) * 40}" fill="hsl(${(s * 113) % 360},70%,60%)"/><rect x="${(s * 31) % (w / 2)}" y="${(s * 17) % (h / 2)}" width="${300 + (s % 4) * 90}" height="${180 + (s % 3) * 70}" fill="hsl(${(s * 71) % 360},50%,${20 + (s % 6) * 10}%)" transform="rotate(${s * 13} ${w / 2} ${h / 2})"/></svg>`)).png().toBuffer();
-const img = async (w, h) => photo(++seed, w, h);
+const photo = (s, w = 1536, h = 1024) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><defs><linearGradient id="g" x1="${s % 2}" y1="0" x2="${1 - (s % 2)}" y2="1"><stop offset="0" stop-color="hsl(${s * 47 % 360},70%,${30 + s * 7 % 40}%)"/><stop offset="1" stop-color="hsl(${s * 91 % 360},60%,${20 + s * 13 % 50}%)"/></linearGradient></defs><rect width="${w}" height="${h}" fill="url(#g)"/><circle cx="${(s * 173) % w}" cy="${(s * 97) % h}" r="${h / 4}" fill="#fff" opacity=".7"/><rect x="${(s * 311) % w}" y="${(s * 53) % h}" width="${w / 5}" height="${h / 6}" fill="#000" opacity=".5"/><polygon points="${(s * 37) % w},${(s * 71) % h} ${(s * 59) % w},${(s * 13) % h} ${(s * 83) % w},${(s * 29) % h}" fill="hsl(${s * 13 % 360},80%,50%)"/></svg>`)).png().toBuffer();
+const nextImg = () => photo(seed += 7);
+const shaHex = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const key = (p = 'k') => `${p}-${crypto.randomBytes(6).toString('hex')}`;
+const advance = (min) => { offset += min * 60e3; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const NOTAS_OK = { fidelidade: 30, realismo: 24, texturas: 15, aparencia_apetitosa: 10, iluminacao: 9, composicao: 5, ausencia_artefatos: 5 }; // 98
+const AV_OK = { notas: NOTAS_OK, nota_total: 98, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto, ingredientes compatíveis, luz natural, sem texto nem montagem.' };
+const AV_RUIM = { notas: { fidelidade: 10, realismo: 20, texturas: 10, aparencia_apetitosa: 8, iluminacao: 8, composicao: 4, ausencia_artefatos: 3 }, nota_total: 63, fidelidade_confirmada: false, rejeicoes_obrigatorias: { prato_incorreto: true }, justificativa: 'A imagem mostra outro prato, incompatível com a receita.' };
 const b64 = (buf) => ({ tipo: 'base64', mime_type: 'image/png', dados: buf.toString('base64') });
-const shaOf = (b) => crypto.createHash('sha256').update(b).digest('hex');
-const key = () => `k-${crypto.randomBytes(6).toString('hex')}`;
-const advance = (h) => { offset += h * 3600e3; };
-const webps = () => fs.readdirSync(process.env.UPLOADS_DIR).filter((f) => f.endsWith('.webp')).length;
-const job = (jid) => db.get().prepare('SELECT * FROM photo_jobs WHERE id = ?').get(jid);
-const attempt = (aid) => db.get().prepare('SELECT * FROM photo_generation_attempts WHERE id = ?').get(aid);
-const recipeOf = (code) => db.get().prepare('SELECT * FROM recipes WHERE code = ?').get(code);
-const opOf = (oid) => db.get().prepare('SELECT * FROM photo_operations WHERE id = ?').get(oid);
-const counted = () => db.get().prepare('SELECT COUNT(*) n FROM photo_generation_attempts WHERE counts_limit = 1 AND authorized_at > ?').get(new Date(Date.now() + offset - 6 * 3600e3).toISOString().replace('T', ' ').slice(0, 19)).n;
-const AVAL = { notas: { fidelidade: 30, realismo: 24, texturas: 15, aparencia_apetitosa: 10, iluminacao: 9, composicao: 5, ausencia_artefatos: 5 }, nota_total: 98, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto e fiel à receita, foto realista, sem texto nem artefatos.' };
-const setLimits = (o) => db.get().prepare("INSERT INTO photo_limits (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(o));
+const ids = (t) => ({ trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial });
 
-async function rpc(method, params, k = adminKey) {
-  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${k}` }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
-  return res.json();
-}
-async function mcp(name, args = {}, k = adminKey) {
-  const body = await rpc('tools/call', { name, arguments: args }, k);
+/** Cliente MCP genérico: JSON-RPC puro (sem extensões de fornecedor). */
+async function mcp(name, args = {}) {
+  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}`, 'user-agent': 'cliente-mcp-generico/1.0' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
+  const body = await res.json();
   if (body.error) return { status: 'negado', erro: body.error.message };
-  const r = body.result;
-  return r.structuredContent || { status: r.isError ? 'negado' : 'ok', erro: r.content[0].text };
+  return body.result.structuredContent || { status: body.result.isError ? 'negado' : 'ok', erro: body.result.content?.[0]?.text };
 }
-const tarefa = () => mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() });
-const cred = (t) => ({ trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial });
-const autorizar = (t) => mcp('autorizar_geracao_fotografica', cred(t));
-const pronta = async () => { const t = await tarefa(); assert.equal(t.status, 'ok', JSON.stringify(t)); const a = await autorizar(t); assert.equal(a.status, 'ok', JSON.stringify(a)); return t; };
-const entregar = (t, extra = {}) => mcp('entregar_fotografia', { ...cred(t), ...extra });
-/** Cada cenário começa sem nada em andamento e com a janela de 6 h vazia. */
-async function fresh() {
-  setLimits({});
-  for (let i = 0; i < 4; i++) { advance(13); await mcp('reconciliar_trabalhos_fotograficos'); }
-  await W.kick();
+const job = (j) => db.get().prepare('SELECT * FROM photo_jobs WHERE id = ?').get(j);
+const attempt = (a) => db.get().prepare('SELECT * FROM photo_generation_attempts WHERE id = ?').get(a);
+const coverOf = (code) => db.get().prepare('SELECT cover FROM recipes WHERE code = ?').get(code)?.cover || '';
+const windowUsed = () => db.get().prepare("SELECT COUNT(*) n FROM photo_generation_attempts WHERE provider_id != 'manual'").get().n;
+const webps = () => fs.readdirSync(process.env.UPLOADS_DIR).filter((f) => f.endsWith('.webp')).length;
+
+async function tarefa(extra = {}) {
+  const t = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key('t'), ...extra });
+  assert.equal(t.status, 'ok', JSON.stringify(t));
+  return t;
+}
+async function autorizada(extra = {}) {
+  const t = await tarefa(extra);
+  const a = await mcp('autorizar_geracao_fotografica', { ...ids(t), idempotency_key: key('a') });
+  assert.equal(a.status, 'ok', JSON.stringify(a));
+  return t;
+}
+async function waitState(jobId, states, ms = 15000) {
+  const end = Date.now() + ms;
+  let c;
+  while (Date.now() < end) {
+    c = await mcp('consultar_trabalho_fotografico', { trabalho_id: jobId });
+    if (states.includes(c.estado)) return c;
+    await sleep(60);
+  }
+  assert.fail(`timeout esperando ${states} (atual: ${c?.estado} ${JSON.stringify(c?.operacao)})`);
+}
+async function restart() { // "reinicia" o processo: fecha e reabre o banco; o worker volta pela inicialização
+  engine.stop();
+  db.close();
+  db.open(DBFILE);
+  pcfg.reset();
+  engine.startup();
 }
 
 test.before(async () => {
   fake = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    req.body = Buffer.concat(chunks);
-    if (u.pathname.startsWith('/files/')) {
-      const name = u.pathname.slice(7);
-      if (name === 'expirada') { res.writeHead(403); return res.end(); }
-      if (name === 'erro500') { res.writeHead(500); return res.end(); }
-      if (files[name]) { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(files[name]); }
-      res.writeHead(404); return res.end();
-    }
-    const h = fakeRoutes[`${req.method} ${u.pathname}`];
-    if (h) return h(req, res, u);
+    let body = '';
+    for await (const c of req) body += c;
+    if (u.pathname.startsWith('/files/')) { const img = await photo(Number(u.pathname.split('/').pop())); res.writeHead(200, { 'content-type': 'image/png' }); return res.end(img); }
+    if (u.pathname === '/expirada') { res.writeHead(404); return res.end(); }
+    if (u.pathname === '/erro500') { res.writeHead(500); return res.end('falha'); }
+    if (u.pathname === '/prov/sync') { provHits.auth.push(req.headers.authorization); const img = await photo(900); res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ imagem_base64: img.toString('base64') })); }
+    if (u.pathname === '/prov/async') { res.writeHead(202, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ id: `ext-${JSON.parse(body).referencia}` })); }
+    if (u.pathname.startsWith('/prov/poll/')) { provHits.polls++; if (provHits.polls < 2) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ status: 'pendente' })); } res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ status: 'concluido', imagem_url: `${F}/files/950` })); }
+    if (u.pathname === '/prov/500') { res.writeHead(500); return res.end(); }
     res.writeHead(404); res.end();
   }).listen(0, '127.0.0.1');
   await new Promise((r) => fake.once('listening', r));
   F = `http://127.0.0.1:${fake.address().port}`;
-  db.open(path.join(tmp, 'chef-test.db'));
+  db.open(DBFILE);
+  pcfg.set({ limite_global: 200, concorrencia: 10, worker_intervalo_ms: 200, worker_lease_segundos: 30 });
   prod._test.now = () => Date.now() + offset;
   server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${server.address().port}`;
   adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
-  adminKey = auth.createApiKey(adminId, 'agente-generico').key;
-  const admin2 = auth.createUser({ email: 'revisor@exemplo.com', name: 'Revisor', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
-  admin2Key = auth.createApiKey(admin2, 'revisor').key;
-  const list = ['Bolo de fubá com goiabada', 'Pudim de tapioca', 'Feijão tropeiro', 'Lasanha de berinjela', 'Brigadeiro de colher', 'Coxinha de jaca', 'Quindim de abóbora', 'Moqueca de banana-da-terra',
-    'Escondidinho de abóbora', 'Pão de batata', 'Torta de maçã', 'Arroz carreteiro', 'Curau de milho', 'Strogonoff de palmito', 'Baião de três', 'Caruru', 'Cuscuz nordestino', 'Sopa de ervilha', 'Beiju', 'Bobó de frango',
-    'Galinhada mineira', 'Pé de moleque', 'Cocada de forno', 'Rocambole de chocolate', 'Empadinha de palmito', 'Sonho de padaria', 'Caldo de mocotó', 'Mandioca frita', 'Salada de grão-de-bico', 'Mousse de limão',
-    'Picanha na brasa', 'Risoto de cogumelos', 'Panqueca de carne', 'Torta de frango', 'Pastel de feira', 'Quibe assado', 'Esfiha aberta', 'Bolo de cenoura', 'Bolo de banana', 'Pavê de pêssego',
-    'Arroz de pato', 'Peixe assado', 'Camarão na moranga', 'Farofa de bacon', 'Couve refogada', 'Abobrinha recheada', 'Berinjela à parmegiana', 'Frango xadrez', 'Yakissoba', 'Sushi caseiro'];
-  list.forEach((t, i) => {
-    const r = recipes.create({ title: t, ingredients: `${t.split(' ')[0].toLowerCase()} fresco\nsal\nazeite`, steps: `Prepare ${t.toLowerCase()} com cuidado.\nSirva em seguida.`, status: 'published' }, adminId);
-    db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(9000 - i * 100, r.id);
+  adminKey = auth.createApiKey(adminId, 'agente').key;
+  const pratos = ['Bolo de cenoura', 'Pudim de leite', 'Feijoada', 'Lasanha', 'Brigadeiro', 'Coxinha', 'Quindim', 'Moqueca', 'Escondidinho', 'Pão de queijo', 'Torta de limão', 'Arroz doce', 'Canjica', 'Cuscuz', 'Vatapá', 'Baião de dois', 'Tutu de feijão', 'Pamonha', 'Curau', 'Bobó de camarão', 'Galinhada', 'Arroz carreteiro', 'Paçoca', 'Cocada', 'Mungunzá', 'Acarajé', 'Tapioca', 'Bolinho de chuva', 'Rabanada', 'Sagu', 'Strogonoff', 'Picadinho', 'Farofa', 'Caldo verde', 'Bolo de fubá', 'Manjar', 'Pavê', 'Mousse de maracujá', 'Empadão', 'Torta de frango'];
+  pratos.forEach((t, i) => {
+    R[t] = recipes.create({ title: t, ingredients: `ingrediente ${i} de ${t.toLowerCase()}\nsal\nágua ${i}`, steps: `Prepare ${t.toLowerCase()} com cuidado.\nSirva.`, status: 'published' }, adminId);
+    db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(10000 - i * 10, R[t].id);
   });
+  engine.start();
 });
-test.after(() => { W.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { engine.stop(); server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
-// ---------------------------------------------------------------- descoberta
-test('descoberta MCP real: ferramentas universais presentes, só JSON Schema padrão; só entregar_fotografia aceita o arquivo nativo (opcional)', async () => {
-  const list = await rpc('tools/list', {});
-  const by = Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
-  for (const n of ['descobrir_capacidades_fotograficas', 'obter_proxima_tarefa_fotografica', 'autorizar_geracao_fotografica', 'receber_imagem_universal', 'registrar_avaliacao_imagem', 'solicitar_publicacao_imagem', 'entregar_fotografia', 'consultar_trabalho_fotografico', 'listar_trabalhos_pendentes', 'reconciliar_trabalhos_fotograficos', 'diagnosticar_producao_universal',
-    'iniciar_transferencia_imagem', 'enviar_fragmento_imagem', 'consultar_transferencia_imagem', 'finalizar_transferencia_imagem', 'cancelar_transferencia_imagem',
-    'solicitar_proxima_fotografia', 'concluir_fotografia', 'registrar_resultado_geracao', 'publicar_fotografia_validada']) assert.ok(by[n], `falta ${n}`);
-  assert.deepEqual(by.entregar_fotografia._meta, { 'openai/fileParams': ['arquivo'] });
-  assert.ok(!by.entregar_fotografia.inputSchema.required.includes('arquivo'));
-  for (const n of ['obter_proxima_tarefa_fotografica', 'autorizar_geracao_fotografica', 'registrar_avaliacao_imagem', 'solicitar_publicacao_imagem', 'consultar_trabalho_fotografico']) {
-    assert.equal(by[n]._meta?.['openai/fileParams'], undefined);
-    assert.equal(by[n].inputSchema.type, 'object');
+test('descoberta MCP real: ferramentas universais com JSON Schema válido, sem exigir extensões', async () => {
+  const list = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }).then((r) => r.json());
+  const names = list.result.tools.map((t) => t.name);
+  for (const n of ['descobrir_capacidades_fotograficas', 'obter_proxima_tarefa_fotografica', 'autorizar_geracao_fotografica', 'receber_imagem_universal', 'registrar_avaliacao_imagem', 'solicitar_publicacao_imagem', 'entregar_fotografia', 'consultar_trabalho_fotografico', 'listar_trabalhos_pendentes', 'reconciliar_trabalhos_fotograficos', 'diagnosticar_producao_universal', 'iniciar_transferencia_imagem', 'enviar_fragmento_imagem', 'consultar_transferencia_imagem', 'finalizar_transferencia_imagem', 'cancelar_transferencia_imagem', 'gerar_com_fornecedor']) assert.ok(names.includes(n), n);
+  for (const t of list.result.tools.filter((x) => /fotogr|imagem|fornecedor/.test(x.name) && !['publicar_fotografia_validada'].includes(x.name))) { // a ferramenta antiga do ChatGPT continua como era
+    assert.equal(t.inputSchema.type, 'object', t.name);
+    assert.ok(!(t.inputSchema.required || []).includes('arquivo'), `${t.name} não pode exigir o arquivo nativo da OpenAI`);
   }
-  const cap = await (await fetch(`${base}/api/v1/producao-fotos/capacidades`)).json();
-  assert.equal(cap.versoes.motor, '2.0');
-  assert.ok(cap.modalidades_transferencia.length >= 6);
-  assert.ok(cap.estados.generation_unknown && cap.estados.manual_review);
-  assert.deepEqual(cap.fornecedores.map((p) => p.id).sort(), ['manual', 'mcp_externo'], 'só os fornecedores sem custo e sem integração vêm ligados');
+  const ent = list.result.tools.find((t) => t.name === 'entregar_fotografia');
+  assert.deepEqual(ent._meta['openai/fileParams'], ['arquivo'], 'ChatGPT continua com o arquivo nativo (opcional)');
+  const cap = await mcp('descobrir_capacidades_fotograficas');
+  assert.equal(cap.versao, 'chef-photo/2');
+  assert.ok(cap.modalidades_transferencia.some((m) => m.tipo === 'fragmentos'));
+  assert.ok(cap.estados.includes('generation_unknown') && cap.estados.includes('awaiting_review'));
+  assert.equal(cap.limites_producao.limite_global, 200);
 });
 
-test('tarefa: reserva NÃO consome limite; prompt explícito; autorizar conta uma vez só (repetir é idempotente)', async () => {
-  await fresh();
-  const n0 = counted();
+test('fluxo universal completo (cliente genérico, Base64): reserva não consome limite; autorização consome uma; worker publica', async () => {
+  const before = windowUsed();
   const t = await tarefa();
-  assert.equal(t.status, 'ok');
-  assert.equal(t.autorizada, false);
-  assert.ok(t.credencial && !t.token_autorizacao);
-  assert.match(t.prompt_geracao, new RegExp(t.titulo));
-  assert.match(t.prompt_geracao, /3:2/);
-  assert.match(t.prompt_negativo, /texto/);
-  assert.ok(t.ingredientes.length && t.modo_de_preparo.length && t.hash_conteudo && t.prazo_validade && t.chave_idempotencia);
-  assert.equal(counted(), n0, 'reservar não conta');
-  const early = await entregar(t, { fonte: b64(await img()) });
-  assert.equal(early.codigo_erro, 'nao_autorizada');
-  const [a1, a2] = await Promise.all([autorizar(t), autorizar(t)]);
-  assert.equal(a1.status, 'ok'); assert.equal(a2.status, 'ok');
-  assert.equal([a1, a2].filter((x) => x.idempotente).length, 1);
-  assert.equal(counted(), n0 + 1, 'duas chamadas simultâneas de autorização contam UMA vez');
-  const bad = await mcp('autorizar_geracao_fotografica', { ...cred(t), credencial: 'x'.repeat(40) });
-  assert.equal(bad.codigo_erro, 'token_invalido');
+  assert.equal(t.autorizado, false);
+  assert.ok(t.prompt_geracao.includes(t.titulo) && t.prompt_negativo.includes('texto'));
+  assert.ok(t.credencial && t.hash_conteudo && t.chave_idempotencia && t.prazo_reserva && t.descricao_fotografica);
+  assert.equal(windowUsed(), before, 'reservar não conta no limite');
+  const a = await mcp('autorizar_geracao_fotografica', { ...ids(t), idempotency_key: key() });
+  assert.equal(a.autorizado, true);
+  assert.equal(windowUsed(), before + 1);
+  const img = await nextImg();
+  const e = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(img), avaliacao: AV_OK, idempotency_key: key('e'), cliente: { cliente: 'teste-generico' } });
+  assert.equal(e.status, 'ok', JSON.stringify(e));
+  assert.equal(e.arquivo.sha256, shaHex(img));
+  assert.equal(e.avaliacao.resultado, 'aprovada');
+  assert.match(e.operacao_id, /^op_/);
+  const c = await waitState(t.trabalho_id, ['published']);
+  assert.equal(c.progresso, 100);
+  assert.equal(c.publicacao.confirmada, true);
+  assert.match(coverOf(t.codigo_receita), /^\/uploads\/.+\.webp$/);
+  const meta = await sharp(path.join(process.env.UPLOADS_DIR, coverOf(t.codigo_receita).replace('/uploads/', ''))).metadata();
+  assert.deepEqual([meta.format, meta.width, meta.height], ['webp', 1536, 1024]);
+  assert.equal(windowUsed(), before + 1, 'receber, avaliar e publicar não consomem autorização');
+  const rev = db.get().prepare('SELECT file_sha256 FROM photo_quality_reviews WHERE attempt_id = ?').get(t.tentativa_id);
+  assert.equal(rev.file_sha256, shaHex(img), 'avaliação vinculada ao hash exato');
 });
 
-// ---------------------------------------------------------------- cenários 1–20
-test('1. ChatGPT encerra a conversa depois de gerar: outro agente entrega a MESMA imagem depois da reserva expirar, sem nova autorização', async () => {
-  await fresh();
-  const t = await pronta();
-  const n = counted();
-  advance(1); // conversa encerrada, reserva de 45 min venceu
-  await mcp('reconciliar_trabalhos_fotograficos');
-  const c = await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id });
-  assert.equal(c.estado_universal, 'generation_unknown');
-  assert.match(c.proxima_acao, /entregar_fotografia/);
-  const p = await mcp('listar_trabalhos_pendentes', { categoria: 'aguardando_arquivo' });
-  assert.ok(p.itens.some((x) => x.trabalho_id === t.trabalho_id));
-  const buf = await img();
-  const r = await entregar(t, { fonte: b64(buf), avaliacao: AVAL, cliente: { cliente: 'outro-agente' } });
-  assert.equal(r.status, 'ok', JSON.stringify(r));
-  assert.ok(r.operacao_id);
-  assert.equal(counted(), n, 'retomada não consome autorização');
-  await W.kick();
-  const done = await mcp('consultar_trabalho_fotografico', { operacao_id: r.operacao_id });
-  assert.equal(done.estado_universal, 'published');
-  assert.equal(recipeOf(t.codigo_receita).cover, done.publicacao.capa);
-  assert.equal(done.arquivo.sha256, shaOf(buf));
-});
-
-test('2. cliente desconecta logo após entregar: o worker automático publica sozinho', async () => {
-  await fresh();
-  const t = await pronta();
-  const before = webps();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
+test('1/12. ChatGPT encerra a conversa depois de gerar: a reserva expira, a geração vira desconhecida e a MESMA imagem é entregue depois, sem nova autorização', async () => {
+  const t = await autorizada({ fornecedor: 'chatgpt' });
+  const used = windowUsed();
+  advance(50); // passou o prazo da autorização (45 min)
+  const r = await mcp('reconciliar_trabalhos_fotograficos');
   assert.equal(r.status, 'ok');
-  assert.ok(['processing', 'publishing'].includes(r.estado_universal), r.estado_universal);
-  assert.equal(recipeOf(t.codigo_receita).cover || '', '', 'resposta imediata, antes de publicar');
-  // nenhuma outra chamada do agente: só o laço do servidor
-  W.start();
-  const until = Date.now() + 10000;
-  while (Date.now() < until && opOf(r.operacao_id).state !== 'done') await new Promise((ok) => setTimeout(ok, 50));
-  W.stop();
-  assert.equal(opOf(r.operacao_id).state, 'done');
-  assert.equal(job(t.trabalho_id).state, 'completed');
-  assert.equal(webps(), before + 1);
-  const meta = await sharp(path.join(process.env.UPLOADS_DIR, recipeOf(t.codigo_receita).cover.replace('/uploads/', ''))).metadata();
-  assert.deepEqual([meta.format, meta.width, meta.height, !!meta.exif], ['webp', 1536, 1024, false]);
+  const c = await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id });
+  assert.equal(c.estado, 'generation_unknown');
+  assert.match(c.proxima_acao, /MESMA imagem/);
+  // outra conversa / outro cliente entrega pela credencial original
+  const e = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key('e') });
+  assert.equal(e.status, 'ok', JSON.stringify(e));
+  await waitState(t.trabalho_id, ['published']);
+  assert.equal(windowUsed(), used, 'nenhuma autorização nova');
 });
 
-test('3 e 13. servidor reinicia durante transferência fragmentada (fora de ordem): retoma sem reenviar o que chegou', async () => {
-  await fresh();
-  const t = await pronta();
-  const buf = await img();
-  const size = 64 * 1024;
+test('2. cliente desconecta logo depois de entregar: o worker publica sozinho', async () => {
+  engine.stop();
+  const t = await autorizada();
+  const e = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key('e') });
+  assert.equal(e.estado, 'processing', 'devolve na hora, sem esperar o processamento');
+  // o cliente some: nenhuma chamada a mais dele. O worker (re)iniciado conclui.
+  engine.start();
+  const end = Date.now() + 15000;
+  while (job(t.trabalho_id).state !== 'completed' && Date.now() < end) await sleep(50);
+  assert.equal(job(t.trabalho_id).state, 'completed');
+  assert.ok(coverOf(t.codigo_receita));
+});
+
+test('3/13. servidor reinicia durante a transferência; fragmentos fora de ordem; retomada e entrega por fragmentos MCP', async () => {
+  const t = await autorizada();
+  const img = await nextImg();
+  const size = 4096;
   const parts = [];
-  for (let i = 0; i * size < buf.length; i++) parts.push(buf.subarray(i * size, (i + 1) * size));
-  const s = await mcp('iniciar_transferencia_imagem', { mime_type: 'image/png', tamanho_total: buf.length, sha256: shaOf(buf), tamanho_fragmento: size, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, idempotency_key: key() });
+  for (let i = 0; i * size < img.length; i++) parts.push(img.subarray(i * size, (i + 1) * size));
+  const s = await mcp('iniciar_transferencia_imagem', { mime_type: 'image/png', tamanho_total: img.length, sha256: shaHex(img), tamanho_fragmento: size, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, idempotency_key: key('x') });
   assert.equal(s.status, 'ok', JSON.stringify(s));
   const order = parts.map((_, i) => i).reverse(); // fora de ordem
-  const half = order.slice(0, Math.ceil(order.length / 2));
-  for (const i of half) assert.equal((await mcp('enviar_fragmento_imagem', { transferencia_id: s.transferencia_id, indice: i, dados: parts[i].toString('base64'), sha256_fragmento: shaOf(parts[i]) })).status, 'ok');
-  // "reinício": o estado está no banco e no disco; recuperação na partida
-  prod.startup(); require('../src/imgxfer').sweep({ force: true });
-  const c = await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id });
-  assert.equal(c.estado_universal, 'receiving');
-  const st = await mcp('consultar_transferencia_imagem', { transferencia_id: s.transferencia_id });
-  assert.deepEqual(st.fragmentos_pendentes.sort((a, b) => a - b), order.slice(half.length).sort((a, b) => a - b));
-  for (const i of st.fragmentos_pendentes) await mcp('enviar_fragmento_imagem', { transferencia_id: s.transferencia_id, indice: i, dados: parts[i].toString('base64'), sha256_fragmento: shaOf(parts[i]) });
+  const half = Math.floor(order.length / 2);
+  for (const i of order.slice(0, half)) assert.equal((await mcp('enviar_fragmento_imagem', { transferencia_id: s.transferencia_id, indice: i, dados: parts[i].toString('base64'), sha256_fragmento: shaHex(parts[i]) })).status, 'ok');
+  assert.equal((await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id })).estado, 'receiving');
+  await restart();
+  const q = await mcp('consultar_transferencia_imagem', { transferencia_id: s.transferencia_id });
+  assert.equal(q.fragmentos_pendentes.length, parts.length - half);
+  for (const i of q.fragmentos_pendentes) await mcp('enviar_fragmento_imagem', { transferencia_id: s.transferencia_id, indice: i, dados: parts[i].toString('base64'), sha256_fragmento: shaHex(parts[i]) });
   const f = await mcp('finalizar_transferencia_imagem', { transferencia_id: s.transferencia_id });
-  assert.equal(f.sha256, shaOf(buf));
-  const r = await entregar(t, { arquivo_id: f.arquivo_id, avaliacao: AVAL });
-  assert.equal(r.status, 'ok', JSON.stringify(r));
-  await W.kick();
-  assert.equal(job(t.trabalho_id).state, 'completed');
+  assert.equal(f.sha256, shaHex(img));
+  const e = await mcp('entregar_fotografia', { ...ids(t), arquivo_id: f.arquivo_id, avaliacao: AV_OK, idempotency_key: key('e') });
+  assert.equal(e.status, 'ok', JSON.stringify(e));
+  await waitState(t.trabalho_id, ['published']);
 });
 
-test('4. servidor reinicia durante o processamento: lease do processo anterior é liberado na partida e a publicação acontece uma vez', async () => {
-  await fresh();
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
-  // simula o processo anterior (mesmo host) que morreu segurando a operação
-  db.get().prepare("UPDATE photo_operations SET state = 'running', lease_owner = ?, lease_until = ?, tries = 1 WHERE id = ?").run(`${os.hostname()}:99999:morto`, prod._internal.sql(3600e3), r.operacao_id);
-  await W.kick();
-  assert.equal(opOf(r.operacao_id).lease_owner, `${os.hostname()}:99999:morto`, 'lease válido de outro processo: ninguém toca');
-  assert.equal(job(t.trabalho_id).state, 'approved');
+test('4. servidor reinicia durante o processamento: lease vence e o worker retoma do original', async () => {
+  engine.stop();
+  const t = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key('e') });
+  engine._test.crashOn = 'publicar'; // processo "morre" com a operação em andamento
+  await engine.tick();
+  engine._test.crashOn = null;
+  assert.equal(job(t.trabalho_id).state, 'uploading');
+  assert.equal(db.get().prepare("SELECT state FROM photo_operations WHERE job_id = ?").get(t.trabalho_id).state, 'running');
+  advance(1); // lease de 30 s venceu
+  await restart();
+  await waitState(t.trabalho_id, ['published']);
+  assert.equal(db.get().prepare("SELECT COUNT(*) n FROM media_files WHERE recipe_id = (SELECT recipe_id FROM photo_jobs WHERE id = ?)").get(t.trabalho_id).n, 1);
+});
+
+test('5/19. servidor reinicia durante a publicação: conclusão a partir do arquivo preparado, uma única vez', async () => {
+  engine.stop();
+  const t = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key('e') });
   const before = webps();
-  W.start(); W.stop(); // partida: libera leases deste host
-  await W.kick();
-  assert.equal(opOf(r.operacao_id).state, 'done');
-  assert.equal(job(t.trabalho_id).state, 'completed');
-  assert.equal(webps(), before + 1);
-});
-
-test('5 e 19. servidor reinicia DURANTE a publicação (arquivo preparado, banco não gravado) e publicação parcialmente concluída: reconciliação sem duplicar', async () => {
-  await fresh();
-  // 5: queda depois de preparar o WebP e antes de gravar
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL, publicar: false });
-  assert.equal(r.estado_universal, 'approved');
-  const E = require('../src/photoengine');
   prod._test.faults.durante_upload = true;
-  await E.publishStored(t.tentativa_id, 'worker').catch(() => {});
+  await engine.tick();
   delete prod._test.faults.durante_upload;
   assert.equal(job(t.trabalho_id).state, 'uploading');
-  const before = webps();
-  prod.startup(); // reinício: conclui a partir do arquivo preparado
-  assert.equal(job(t.trabalho_id).state, 'completed');
-  assert.equal(webps(), before + 1);
-  assert.equal(db.get().prepare('SELECT COUNT(*) n FROM media_files WHERE recipe_id = ?').get(recipeOf(t.codigo_receita).id).n, 1);
-  // 19: a capa chegou a ser gravada, mas a tentativa não foi marcada (queda no meio)
-  const t2 = await pronta();
-  await entregar(t2, { fonte: b64(await img()), avaliacao: AVAL, publicar: false });
-  prod._test.faults.durante_upload = true;
-  await E.publishStored(t2.tentativa_id, 'worker').catch(() => {});
-  delete prod._test.faults.durante_upload;
-  const planned = attempt(t2.tentativa_id).planned_url;
-  db.get().prepare('UPDATE recipes SET cover = ? WHERE code = ?').run(planned, t2.codigo_receita);
-  advance(1); // a reserva da publicação interrompida vence; a reconciliação assume
-  const rec = await mcp('reconciliar_trabalhos_fotograficos');
-  assert.equal(rec.status, 'ok');
-  assert.equal(job(t2.trabalho_id).state, 'completed');
-  assert.equal(attempt(t2.tentativa_id).state, 'published');
-  assert.equal(recipeOf(t2.codigo_receita).cover, planned);
-  assert.equal(db.get().prepare('SELECT COUNT(*) n FROM media_files WHERE recipe_id = ?').get(recipeOf(t2.codigo_receita).id).n, 0, 'reconciliada sem gravar a publicação de novo');
+  assert.ok(attempt(t.tentativa_id).planned_url, 'arquivo preparado (staging) registrado');
+  advance(1);
+  await restart();
+  await waitState(t.trabalho_id, ['published']);
+  assert.equal(webps(), before + 1, 'publicado uma vez');
+  assert.equal(coverOf(t.codigo_receita), attempt(t.tentativa_id).planned_url);
 });
 
-test('6. o mesmo arquivo enviado duas vezes: uma publicação, nenhuma autorização a mais', async () => {
-  await fresh();
-  const t = await pronta();
-  const n = counted();
-  const buf = await img();
-  const a = await entregar(t, { fonte: b64(buf), avaliacao: AVAL });
-  const b = await entregar(t, { fonte: b64(buf), avaliacao: AVAL });
-  assert.equal(a.status, 'ok'); assert.equal(b.status, 'ok', JSON.stringify(b));
-  assert.equal(a.operacao_id, b.operacao_id);
-  const before = webps();
-  await W.kick();
-  const c = await entregar(t, { fonte: b64(buf), avaliacao: AVAL });
-  assert.equal(c.estado_universal, 'published');
-  assert.equal(webps(), before + 1);
-  assert.equal(counted(), n);
-  const other = await pronta();
-  await entregar(other, { fonte: b64(await img()) });
-  const diff = await entregar(other, { fonte: b64(await img()) });
-  assert.equal(diff.codigo_erro, 'arquivo_divergente', 'uma geração por autorização: outro arquivo na mesma tentativa é recusado');
+test('6/7. mesmo arquivo enviado duas vezes e mesma chave reutilizada: nada é duplicado', async () => {
+  const t = await autorizada();
+  const img = await nextImg();
+  const k = key('e');
+  const used = windowUsed();
+  const e1 = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(img), avaliacao: AV_OK, idempotency_key: k });
+  const e2 = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(img), avaliacao: AV_OK, idempotency_key: k });
+  assert.equal(e2.idempotente, true);
+  assert.equal(e2.operacao_id, e1.operacao_id);
+  const e3 = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(img), idempotency_key: key('e') }); // mesmo arquivo, outra chave
+  assert.equal(e3.status, 'ok', JSON.stringify(e3));
+  await waitState(t.trabalho_id, ['published']);
+  assert.equal(db.get().prepare("SELECT COUNT(*) n FROM photo_operations WHERE job_id = ? AND kind = 'publicar'").get(t.trabalho_id).n, 1);
+  const a2 = await mcp('autorizar_geracao_fotografica', { ...ids(t), idempotency_key: key('a') });
+  assert.equal(a2.idempotente, true, 'nunca autoriza duas vezes a mesma tentativa');
+  assert.equal(windowUsed(), used);
+  // a mesma imagem numa receita diferente é recusada (imagem repetida) e não é publicada
+  const t2 = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(t2), fonte: b64(img), avaliacao: AV_OK, idempotency_key: key('e') });
+  const c = await waitState(t2.trabalho_id, ['rejected', 'retry_wait', 'failed']);
+  assert.equal(c.operacao.erro.codigo, 'imagem_repetida');
+  assert.equal(coverOf(t2.codigo_receita), '');
 });
 
-test('7. mesma chave de idempotência reutilizada: mesma reserva; chave de transferência com outro arquivo é recusada', async () => {
-  await fresh();
-  const k = key();
-  const a = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: k });
-  const b = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: k });
-  assert.equal(a.trabalho_id, b.trabalho_id);
-  assert.equal(a.tentativa_id, b.tentativa_id);
-  const x1 = await img(); const x2 = await img();
-  const k2 = key();
-  assert.equal((await mcp('iniciar_transferencia_imagem', { mime_type: 'image/png', tamanho_total: x1.length, sha256: shaOf(x1), idempotency_key: k2 })).status, 'ok');
-  const again = await mcp('iniciar_transferencia_imagem', { mime_type: 'image/png', tamanho_total: x2.length, sha256: shaOf(x2), idempotency_key: k2 });
-  assert.equal(again.codigo_erro, 'chave_reutilizada');
-});
-
-test('8. dois agentes selecionam ao mesmo tempo: receitas diferentes (concorrência 2) ou uma recusa (concorrência 1)', async () => {
-  await fresh();
-  setLimits({ concorrencia: 2 });
-  const [a, b] = await Promise.all([tarefa(), tarefa()]);
-  assert.equal(a.status, 'ok'); assert.equal(b.status, 'ok');
-  assert.notEqual(a.codigo_receita, b.codigo_receita);
-  const c = await tarefa();
-  assert.equal(c.codigo_erro, 'execucao_ativa');
-  await fresh();
+test('8. dois agentes pedem tarefa ao mesmo tempo: receitas diferentes, nunca a mesma; autorizações concorrentes da mesma tentativa viram uma', async () => {
   const [x, y] = await Promise.all([tarefa(), tarefa()]);
-  assert.equal([x, y].filter((r) => r.status === 'ok').length, 1);
-  assert.equal([x, y].find((r) => r.status !== 'ok').codigo_erro, 'execucao_ativa');
+  assert.notEqual(x.codigo_receita, y.codigo_receita);
+  const used = windowUsed();
+  const [a, b] = await Promise.all([mcp('autorizar_geracao_fotografica', { ...ids(x), idempotency_key: key() }), mcp('autorizar_geracao_fotografica', { ...ids(x), idempotency_key: key() })]);
+  assert.ok([a, b].every((r) => r.status === 'ok' && r.autorizado));
+  assert.equal(windowUsed(), used + 1);
+  assert.equal(db.get().prepare('SELECT COUNT(*) n FROM photo_generation_attempts WHERE id = ?').get(x.tentativa_id).n, 1);
 });
 
-test('9, 10 e 11. arquivo inexistente, URL expirada e HTTP 500: erro claro e nada muda (a tentativa continua aguardando o arquivo)', async () => {
-  await fresh();
-  const t = await pronta();
-  const a = await entregar(t, { arquivo_id: `img_${'0'.repeat(20)}`, avaliacao: AVAL });
-  assert.equal(a.codigo_erro, 'arquivo_inexistente');
-  const b = await entregar(t, { fonte: { tipo: 'url', url: `${F}/files/expirada` }, avaliacao: AVAL });
-  assert.equal(b.codigo_erro, 'url_expirada');
-  const c = await entregar(t, { fonte: { tipo: 'url', url: `${F}/files/erro500` }, avaliacao: AVAL });
-  assert.equal(c.codigo_erro, 'download_falhou');
-  assert.match(c.erro, /não gere outra/);
-  assert.equal((await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id })).estado_universal, 'authorized');
-  files.boa = await img();
-  const ok = await entregar(t, { fonte: { tipo: 'url', url: `${F}/files/boa` }, avaliacao: AVAL });
+test('9/10/11. arquivo inexistente, URL expirada e HTTP 500 na origem: estado preservado, nada publicado, nova entrega funciona', async () => {
+  const t = await autorizada();
+  const n1 = await mcp('entregar_fotografia', { ...ids(t), arquivo_id: `img_${'0'.repeat(20)}`, idempotency_key: key() });
+  assert.equal(n1.codigo_erro, 'arquivo_inexistente');
+  const n2 = await mcp('entregar_fotografia', { ...ids(t), fonte: { tipo: 'url', url: `${F}/expirada` }, idempotency_key: key() });
+  assert.equal(n2.codigo_erro, 'url_expirada');
+  const n3 = await mcp('entregar_fotografia', { ...ids(t), fonte: { tipo: 'url', url: `${F}/erro500` }, idempotency_key: key() });
+  assert.equal(n3.codigo_erro, 'download_falhou');
+  assert.equal((await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id })).estado, 'authorized', 'a tentativa continua aguardando o arquivo');
+  const ok = await mcp('entregar_fotografia', { ...ids(t), fonte: { tipo: 'url', url: `${F}/files/${seed += 7}` }, avaliacao: AV_OK, idempotency_key: key() });
   assert.equal(ok.status, 'ok', JSON.stringify(ok));
+  await waitState(t.trabalho_id, ['published']);
 });
 
-test('11b e 12. fornecedor integrado: HTTP 500 = resultado desconhecido (sem devolver saldo); tempo esgotado = desconhecido; não bloqueia o catálogo', async () => {
-  await fresh();
-  setLimits({ concorrencia: 1 });
-  fakeRoutes['POST /v500'] = (req, res) => { res.writeHead(500); res.end('{}'); };
-  fakeRoutes['POST /lento'] = () => { /* nunca responde */ };
-  for (const [idp, ep] of [['api500', '/v500'], ['apilenta', '/lento']]) {
-    const s = await (await fetch(`${base}/api/v1/producao-fotos/fornecedores/${idp}`, { method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ tipo: 'openai_compativel', nome: idp, endpoint: `${F}${ep}`, ativo: true, timeout_s: 1 }) })).json();
-    assert.equal(s.ativo, true, JSON.stringify(s));
-  }
-  for (const idp of ['api500', 'apilenta']) {
-    const n = counted();
-    const g = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: idp, idempotency_key: key() }) })).json();
-    assert.ok(g.operacao_id, JSON.stringify(g));
-    assert.equal(counted(), n + 1);
-    await W.kick();
-    const at = attempt(g.tentativa_id);
-    assert.equal(at.state, 'unknown', `${idp}: ${at.error_code}`);
-    assert.equal(counted(), n + 1, 'nenhum saldo devolvido');
-    assert.equal(job(g.trabalho_id).state, 'retry_wait');
-    const c = await mcp('consultar_trabalho_fotografico', { trabalho_id: g.trabalho_id });
-    assert.equal(c.estado_universal, 'generation_unknown');
-    // o trabalho desconhecido não bloqueia: outra receita pode ser reservada com concorrência 1
-    const other = await tarefa();
-    assert.equal(other.status, 'ok', JSON.stringify(other));
-    assert.notEqual(other.codigo_receita, g.codigo_receita);
-    await fresh(); setLimits({ concorrencia: 1 });
-  }
-  // a tentativa desconhecida sem arquivo expira depois do período de retomada (nunca aparece como imagem disponível)
-  const exp = db.get().prepare("SELECT COUNT(*) n FROM photo_generation_attempts WHERE provider_id IN ('api500', 'apilenta') AND state = 'expired'").get().n;
-  assert.equal(exp, 2);
+test('14. limite de geração atingido: autorização negada com próxima liberação; reserva, entrega e publicação não consomem', async () => {
+  pcfg.set({ limite_global: windowUsed() + 1 });
+  const t = await autorizada();
+  const t2 = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() });
+  assert.equal(t2.codigo_erro, 'limite_janela');
+  assert.ok(t2.proxima_autorizacao_disponivel);
+  const e = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key() });
+  assert.equal(e.status, 'ok');
+  await waitState(t.trabalho_id, ['published']);
+  pcfg.set({ limite_global: 200 });
 });
 
-test('14. limite atingido: reserva continua possível, autorização é negada com a próxima disponibilidade; anexo manual não conta', async () => {
-  await fresh();
-  for (let i = 0; i < 5; i++) {
-    const t = await pronta();
-    await mcp('entregar_fotografia', { ...cred(t), fonte: b64(await img()), avaliacao: { ...AVAL, nota_total: 73, notas: { fidelidade: 20, realismo: 20, texturas: 10, aparencia_apetitosa: 8, iluminacao: 8, composicao: 4, ausencia_artefatos: 3 } } });
-  }
-  assert.equal(counted(), 5);
-  const t = await tarefa();
-  assert.equal(t.status, 'ok', 'reservar não depende de saldo');
-  const a = await autorizar(t);
-  assert.equal(a.codigo_erro, 'limite_janela');
-  assert.ok(a.proxima_autorizacao_disponivel);
-  const old = await mcp('solicitar_proxima_fotografia', { idempotency_key: key() });
-  assert.ok(['limite_janela', 'execucao_ativa'].includes(old.codigo_erro), 'o fluxo antigo respeita o mesmo limite');
-  // modo manual (painel): não é geração, não conta
-  const code = db.get().prepare("SELECT code FROM recipes WHERE status = 'published' AND (cover IS NULL OR cover = '') AND id NOT IN (SELECT recipe_id FROM photo_jobs WHERE state NOT IN ('completed', 'skipped', 'failed')) ORDER BY id DESC LIMIT 1").get().code;
-  const m = await (await fetch(`${base}/api/v1/producao-fotos/anexar`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ codigo_receita: code, fonte: b64(await img()) }) })).json();
-  assert.equal(m.estado_universal, 'awaiting_review', JSON.stringify(m));
-  assert.equal(counted(), 5);
-  const rv = await mcp('registrar_avaliacao_imagem', { tentativa_id: m.tentativa_id, sha256_arquivo: m.sha256, ...AVAL, solicitar_publicacao: true });
-  assert.ok(rv.operacao_id, JSON.stringify(rv));
-  await W.kick();
-  assert.ok(recipeOf(code).cover);
-});
+test('15/16. imagem incompatível é reprovada e nunca publicada; sem avaliação o worker espera (não inventa); avaliador independente usa o hash exato', async () => {
+  const t = await autorizada();
+  const bad = await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_RUIM, idempotency_key: key() });
+  assert.equal(bad.avaliacao.resultado, 'rejeitada');
+  assert.equal(bad.operacao_id, undefined);
+  const p = await mcp('solicitar_publicacao_imagem', { trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id });
+  assert.equal(p.codigo_erro, 'sem_aprovacao');
+  assert.equal(coverOf(t.codigo_receita), '');
 
-test('15. imagem incompatível com a receita: reprovada, nunca publicada, sem operação de publicação', async () => {
-  await fresh();
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: { ...AVAL, notas: { ...AVAL.notas, fidelidade: 5 }, nota_total: 73, fidelidade_confirmada: false, rejeicoes_obrigatorias: { prato_incorreto: true } } });
-  assert.ok(['retry_wait', 'manual_review'].includes(r.estado), r.estado); // revisão manual se a receita já tinha reprovações seguidas
-  assert.equal(r.operacao_id, null);
-  const ap = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
-  assert.ok(['arquivo_divergente', 'imagem_rejeitada', 'nao_retomavel'].includes(ap.codigo_erro), JSON.stringify(ap));
-  await W.kick();
-  assert.equal(recipeOf(t.codigo_receita).cover || '', '');
-  const lie = await mcp('registrar_avaliacao_imagem', { tentativa_id: t.tentativa_id, sha256_arquivo: attempt(t.tentativa_id).file_sha256, ...AVAL, rejeicoes_obrigatorias: { colagem: true }, resultado: 'aprovada' });
-  assert.equal(lie.codigo_erro, 'aprovacao_invalida');
-});
-
-test('16. falha do avaliador: sem avaliação a imagem fica guardada (nada inventado); avaliação de outro arquivo/incoerente é recusada; outro avaliador conclui', async () => {
-  await fresh();
-  const t = await pronta();
-  const buf = await img();
-  const r = await entregar(t, { fonte: b64(buf) });
-  assert.equal(r.estado_universal, 'awaiting_review');
-  assert.match(r.proximo_passo, /registrar_avaliacao_imagem/);
-  await W.kick();
-  advance(1); await mcp('reconciliar_trabalhos_fotograficos');
-  assert.equal((await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id })).estado_universal, 'awaiting_review', 'imagem recebida não expira com a reserva');
-  assert.equal(recipeOf(t.codigo_receita).cover || '', '');
-  const wrong = await mcp('registrar_avaliacao_imagem', { tentativa_id: t.tentativa_id, sha256_arquivo: 'a'.repeat(64), ...AVAL });
+  const u = await autorizada();
+  const img = await nextImg();
+  const e = await mcp('entregar_fotografia', { ...ids(u), fonte: b64(img), idempotency_key: key() }); // "o avaliador falhou"
+  assert.equal(e.estado, 'awaiting_review');
+  await sleep(600); // o worker roda e não faz nada com ela
+  assert.equal(job(u.trabalho_id).state, 'generated');
+  assert.equal(coverOf(u.codigo_receita), '');
+  const pend = await mcp('listar_trabalhos_pendentes', { estado: 'aguardando_avaliacao' });
+  assert.ok(pend.itens.some((x) => x.trabalho_id === u.trabalho_id));
+  const wrong = await mcp('registrar_avaliacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id, arquivo_sha256: shaHex(Buffer.from('outra')), ...AV_OK, idempotency_key: key() });
   assert.equal(wrong.codigo_erro, 'hash_divergente');
-  const incoh = await mcp('registrar_avaliacao_imagem', { tentativa_id: t.tentativa_id, sha256_arquivo: shaOf(buf), ...AVAL, nota_total: 100 });
-  assert.equal(incoh.codigo_erro, 'nota_total_incoerente');
-  const ok = await mcp('registrar_avaliacao_imagem', { tentativa_id: t.tentativa_id, sha256_arquivo: shaOf(buf), ...AVAL }, admin2Key);
-  assert.equal(ok.estado, 'approved', JSON.stringify(ok));
-  assert.equal(ok.avaliador, 'revisor@exemplo.com');
-  const pub = await mcp('solicitar_publicacao_imagem', { tentativa_id: t.tentativa_id }, admin2Key);
-  assert.ok(pub.operacao_id);
-  await W.kick();
-  assert.equal(job(t.trabalho_id).state, 'completed');
-  assert.equal(db.get().prepare('SELECT file_sha256 FROM photo_quality_reviews WHERE attempt_id = ?').get(t.tentativa_id).file_sha256, shaOf(buf));
-  // sem avaliador por muito tempo: revisão manual, imagem preservada
-  const t2 = await pronta();
-  await entregar(t2, { fonte: b64(await img()) });
-  advance(73); await mcp('reconciliar_trabalhos_fotograficos');
-  assert.equal(job(t2.trabalho_id).state, 'manual_review');
-  assert.ok(prod.originalFile(t2.tentativa_id));
+  const rv = await mcp('registrar_avaliacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id, arquivo_sha256: shaHex(img), ...AV_OK, idempotency_key: key() });
+  assert.equal(rv.avaliador, 'independente');
+  const pub = await mcp('solicitar_publicacao_imagem', { trabalho_id: u.trabalho_id, tentativa_id: u.tentativa_id });
+  assert.match(pub.operacao_id, /^op_/);
+  await waitState(u.trabalho_id, ['published']);
 });
 
-test('17. receita alterada durante o trabalho: nada é publicado', async () => {
-  await fresh();
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
-  const rec = recipeOf(t.codigo_receita);
-  recipes.update(rec.id, { ...recipes.getById(rec.id), ingredients: 'outro ingrediente\nmais um', steps: 'Outro preparo.' });
-  await W.kick();
-  assert.equal(opOf(r.operacao_id).state, 'failed');
-  assert.equal(opOf(r.operacao_id).error_code, 'receita_alterada');
-  assert.equal(recipeOf(t.codigo_receita).cover || '', '');
-  assert.equal(job(t.trabalho_id).state, 'retry_wait');
+test('17/18. receita alterada durante o trabalho e receita que ganha capa antes da conclusão: nada é sobrescrito', async () => {
+  engine.stop();
+  const t = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(t), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key() });
+  const rec = db.get().prepare('SELECT id FROM recipes WHERE code = ?').get(t.codigo_receita);
+  recipes.update(rec.id, { ingredients: 'ingrediente totalmente diferente\nmais um' });
+  const u = await autorizada();
+  await mcp('entregar_fotografia', { ...ids(u), fonte: b64(await nextImg()), avaliacao: AV_OK, idempotency_key: key() });
+  db.get().prepare("UPDATE recipes SET cover = '/uploads/manual.jpg' WHERE code = ?").run(u.codigo_receita);
+  engine.start();
+  const c1 = await waitState(t.trabalho_id, ['retry_wait', 'cancelled']);
+  assert.equal(c1.operacao.erro.codigo, 'receita_alterada');
+  assert.equal(coverOf(t.codigo_receita), '');
+  const c2 = await waitState(u.trabalho_id, ['cancelled']);
+  assert.equal(c2.operacao.erro.codigo, 'capa_existente');
+  assert.equal(coverOf(u.codigo_receita), '/uploads/manual.jpg', 'capa existente preservada');
 });
 
-test('18. receita recebe capa antes da conclusão: capa existente preservada', async () => {
-  await fresh();
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
-  db.get().prepare("UPDATE recipes SET cover = '/uploads/capa-manual.webp' WHERE code = ?").run(t.codigo_receita);
-  await W.kick();
-  assert.equal(opOf(r.operacao_id).error_code, 'capa_existente');
-  assert.equal(recipeOf(t.codigo_receita).cover, '/uploads/capa-manual.webp');
-  assert.equal(job(t.trabalho_id).state, 'skipped');
+test('20. trabalho bloqueado (sem arquivo, resultado desconhecido) não impede as demais receitas; prazo de recuperação expira', async () => {
+  pcfg.set({ concorrencia: 1 });
+  // limpa ativos de testes anteriores
+  for (const j of db.get().prepare(`SELECT id FROM photo_jobs WHERE state IN ('reserved', 'generation_authorized', 'generating', 'generated', 'approved')`).all()) prod.adminJob({ label: 'teste' }, j.id, 'pular');
+  const stuck = await autorizada(); // nunca entrega (o caso BVTT55)
+  const other = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() });
+  assert.equal(other.codigo_erro, 'concorrencia_esgotada', 'enquanto ativo, ocupa a única vaga');
+  advance(50);
+  const ok = await tarefa(); // a vaga liberou sozinha: o trabalho parado não bloqueia o catálogo
+  assert.notEqual(ok.codigo_receita, stuck.codigo_receita);
+  assert.equal((await mcp('consultar_trabalho_fotografico', { trabalho_id: stuck.trabalho_id })).estado, 'generation_unknown');
+  // reserva sem autorização também expira sozinha (15 min) e volta para a fila sem custo
+  const used = windowUsed();
+  advance(20);
+  const again = await tarefa();
+  assert.ok(again.trabalho_id);
+  assert.equal(windowUsed(), used);
+  assert.equal(job(ok.trabalho_id).last_error, 'reserva_expirada_sem_autorizacao');
+  // depois do prazo de recuperação (24 h) sem arquivo: irrecuperável, sem recomendar recuperar imagem inexistente
+  advance(25 * 60);
+  const r = await mcp('reconciliar_trabalhos_fotograficos');
+  assert.ok(r.tentativas_irrecuperaveis >= 1);
+  assert.equal(attempt(stuck.tentativa_id).error_code, 'arquivo_irrecuperavel');
+  const e = await mcp('entregar_fotografia', { ...ids(stuck), fonte: b64(await nextImg()), idempotency_key: key() });
+  assert.equal(e.status, 'negado', 'fora do prazo, não aceita entrega sem nova autorização');
+  pcfg.set({ concorrencia: 10 });
 });
 
-test('20. trabalho bloqueado não impede outras receitas; publicação que falha vai para revisão e pode ser reenviada', async () => {
-  await fresh();
-  const t = await pronta();
-  const r = await entregar(t, { fonte: b64(await img()), avaliacao: AVAL });
-  prod._test.faults.marca_dagua = true;
-  for (let i = 0; i < 6; i++) { await W.kick(); db.get().prepare("UPDATE photo_operations SET next_run_at = datetime('now', '-1 minute') WHERE id = ?").run(r.operacao_id); }
-  delete prod._test.faults.marca_dagua;
-  assert.equal(opOf(r.operacao_id).state, 'failed');
-  assert.equal(job(t.trabalho_id).state, 'manual_review');
-  await mcp('retomar_producao_fotografica'); // falhas técnicas seguidas abriram o circuito
-  const other = await pronta();
-  assert.notEqual(other.codigo_receita, t.codigo_receita);
-  const re = await (await fetch(`${base}/api/v1/producao-fotos/operacoes/${r.operacao_id}/reenviar`, { method: 'POST', headers: { authorization: `Bearer ${adminKey}` } })).json();
-  assert.equal(re.operacao_id, r.operacao_id, JSON.stringify(re));
-  await W.kick();
-  assert.equal(job(t.trabalho_id).state, 'completed');
-});
+test('modo integrado: fornecedor HTTP síncrono, assíncrono com consulta, webhook autenticado e HTTP 500 → resultado desconhecido', async () => {
+  for (const j of db.get().prepare(`SELECT id FROM photo_jobs WHERE state IN ('reserved', 'generation_authorized', 'generating', 'generated', 'approved')`).all()) prod.adminJob({ label: 'teste' }, j.id, 'pular');
+  const save = (b) => fetch(`${base}/api/v1/producao-fotos/v2/fornecedores`, { method: 'POST', headers: { authorization: `Bearer ${adminKey}`, 'content-type': 'application/json' }, body: JSON.stringify(b) }).then((r) => r.json());
+  // pago sem autorização explícita não roda
+  assert.equal((await save({ id: 'pago', nome: 'Pago', tipo: 'http_generico', modo: 'integrado', ativo: true, endpoint: `${F}/prov/sync`, permitir_rede_local: true, pago: true, custo_centavos: 10 })).status, 'ok');
+  const np = await mcp('gerar_com_fornecedor', { fornecedor: 'pago', idempotency_key: key() });
+  assert.equal(np.codigo_erro, 'fornecedor_pago_nao_autorizado');
+  // tipo sem integração direta não pode ser "integrado"
+  assert.equal((await save({ id: 'openai-x', tipo: 'openai', modo: 'integrado', ativo: true })).codigo_erro, 'sem_integracao_direta');
+  // https obrigatório fora da rede local
+  assert.equal((await save({ id: 'inseguro', tipo: 'http_generico', modo: 'integrado', endpoint: 'http://exemplo.com/x' })).codigo_erro, 'endpoint_nao_https');
 
-// ---------------------------------------------------------------- fornecedores integrados
-test('fornecedor compatível com OpenAI (falso, local): gera, imagem 16:9 é recortada para 3:2 sem deformar e aguarda avaliação', async () => {
-  await fresh();
-  const wide = await img(1792, 1008);
-  let auth = null;
-  fakeRoutes['POST /v1/images/generations'] = (req, res) => { auth = req.headers.authorization; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ b64_json: wide.toString('base64') }] })); };
-  await (await fetch(`${base}/api/v1/producao-fotos/fornecedores/localai`, { method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ tipo: 'openai_compativel', nome: 'LocalAI', endpoint: `${F}/v1/images/generations`, ativo: true, chave_api: 'segredo-local-123', limite: 1, janela_horas: 6 }) })).json();
-  const list = await (await fetch(`${base}/api/v1/producao-fotos/fornecedores`, { headers: { authorization: `Bearer ${adminKey}` } })).json();
-  const pv = list.items.find((p) => p.id === 'localai');
-  assert.equal(pv.segredo_configurado, true);
-  assert.ok(!JSON.stringify(list).includes('segredo-local-123'), 'segredo nunca é devolvido');
-  assert.equal(fs.statSync(path.join(process.env.DATA_DIR, 'photo-provider-secrets.json')).mode & 0o777, 0o600);
-  const g = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: 'localai', idempotency_key: key() }) })).json();
-  await W.kick();
-  assert.equal(auth, 'Bearer segredo-local-123');
-  const c = await mcp('consultar_trabalho_fotografico', { trabalho_id: g.trabalho_id });
-  assert.equal(c.estado_universal, 'awaiting_review', JSON.stringify(c));
-  const f = await prod._internal.loadOriginal(attempt(g.tentativa_id));
-  assert.equal(Math.round((f.width / f.height) * 100) / 100, 1.5);
-  // limite próprio do fornecedor (1 em 6 h)
-  const again = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: 'localai', idempotency_key: key() }) })).json();
-  assert.equal(again.codigo_erro, 'limite_fornecedor', JSON.stringify(again));
-  const logs = db.get().prepare('SELECT detail FROM photo_audit_logs').all().map((x) => x.detail).join(' ');
-  assert.ok(!logs.includes('segredo-local-123'));
-});
+  assert.equal((await save({ id: 'sync', tipo: 'http_generico', modo: 'integrado', ativo: true, endpoint: `${F}/prov/sync`, permitir_rede_local: true, credencial_env: 'PROV_TEST_KEY' })).fornecedor.credencial_configurada, true);
+  const g = await mcp('gerar_com_fornecedor', { fornecedor: 'sync', idempotency_key: key() });
+  assert.equal(g.status, 'ok', JSON.stringify(g));
+  const c = await waitState(g.trabalho_id, ['awaiting_review']);
+  assert.equal(provHits.auth.pop(), 'Bearer segredo-do-fornecedor', 'credencial vinda da variável de ambiente');
+  assert.ok(!JSON.stringify(await mcp('diagnosticar_producao_universal')).includes('segredo-do-fornecedor'), 'diagnóstico sem credenciais');
+  const rv = await mcp('registrar_avaliacao_imagem', { trabalho_id: g.trabalho_id, tentativa_id: g.tentativa_id, arquivo_sha256: c.arquivo.sha256, ...AV_OK, idempotency_key: key() });
+  assert.equal(rv.estado, 'approved');
+  await mcp('solicitar_publicacao_imagem', { trabalho_id: g.trabalho_id, tentativa_id: g.tentativa_id });
+  await waitState(g.trabalho_id, ['published']);
 
-test('ComfyUI (falso, local): pedido assíncrono acompanhado por consulta até a imagem chegar', async () => {
-  await fresh();
-  const out = await img();
-  let polls = 0;
-  fakeRoutes['POST /prompt'] = (req, res) => { const b = JSON.parse(req.body.toString()); assert.match(JSON.stringify(b.prompt), /Fotografia realista/); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ prompt_id: 'abc123' })); };
-  fakeRoutes['GET /history/abc123'] = (req, res) => { polls++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(polls < 2 ? {} : { abc123: { status: { completed: true }, outputs: { 9: { images: [{ filename: 'x.png', subfolder: '', type: 'output' }] } } } })); };
-  fakeRoutes['GET /view'] = (req, res) => { res.writeHead(200, { 'content-type': 'image/png' }); res.end(out); };
-  await (await fetch(`${base}/api/v1/producao-fotos/fornecedores/comfyui`, { method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ endpoint: F, ativo: true, intervalo_consulta_s: 1, parametros: { workflow: { 6: { inputs: { text: '{{prompt}}' } }, 7: { inputs: { text: '{{negativo}}' } }, 3: { inputs: { seed: '{{semente}}' } } } } }) })).json();
-  const g = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: 'comfyui', idempotency_key: key() }) })).json();
-  assert.ok(g.operacao_id, JSON.stringify(g));
-  for (let i = 0; i < 5 && attempt(g.tentativa_id).state !== 'generated'; i++) {
-    await W.kick();
-    db.get().prepare("UPDATE photo_operations SET next_run_at = datetime('now', '-1 day') WHERE kind = 'consultar' AND state IN ('queued', 'retry_wait')").run();
-  }
-  assert.equal(attempt(g.tentativa_id).state, 'generated');
-  assert.equal(attempt(g.tentativa_id).external_ref, 'abc123');
-  assert.ok(polls >= 2);
-  assert.equal(attempt(g.tentativa_id).file_sha256, shaOf(out));
-});
+  await save({ id: 'poll', tipo: 'http_generico', modo: 'integrado', ativo: true, endpoint: `${F}/prov/async`, endpoint_consulta: `${F}/prov/poll/{id}`, suporta_consulta: true, permitir_rede_local: true });
+  const gp = await mcp('gerar_com_fornecedor', { fornecedor: 'poll', idempotency_key: key() });
+  await waitState(gp.trabalho_id, ['awaiting_review'], 30000);
+  assert.ok(provHits.polls >= 2, 'consultou até concluir');
 
-test('HTTP personalizado com webhook: assinatura HMAC obrigatória, replay recusado, imagem vinculada', async () => {
-  await fresh();
-  const out = await img();
-  fakeRoutes['POST /gerar'] = (req, res) => { const b = JSON.parse(req.body.toString()); assert.ok(b.callback_url === undefined || /webhook\/meuservico$/.test(b.callback_url)); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'job-77' })); };
-  const secret = 'whsec-teste-123456';
-  await (await fetch(`${base}/api/v1/producao-fotos/fornecedores/meuservico`, { method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ tipo: 'http_generico', endpoint: `${F}/gerar`, ativo: true, callback: true, segredo_webhook: secret }) })).json();
-  const g = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: 'meuservico', idempotency_key: key() }) })).json();
-  await W.kick();
-  assert.equal(attempt(g.tentativa_id).external_ref, 'job-77');
-  const body = JSON.stringify({ id: 'job-77', imagem_base64: out.toString('base64') });
-  const send = (sig, ts = Math.floor(Date.now() / 1000), nonce = crypto.randomBytes(12).toString('hex')) => fetch(`${base}/api/v1/producao-fotos/webhook/meuservico`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-chef-timestamp': String(ts), 'x-chef-nonce': nonce, 'x-chef-signature': sig ?? crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex') }, body });
-  assert.equal((await send('00'.repeat(32))).status, 401);
-  assert.equal((await send(undefined, Math.floor(Date.now() / 1000) - 3600)).status, 401, 'timestamp antigo');
+  await save({ id: 'hook', tipo: 'http_generico', modo: 'integrado', ativo: true, endpoint: `${F}/prov/async`, suporta_callback: true, segredo_webhook_env: 'PROV_WEBHOOK_SECRET', permitir_rede_local: true });
+  const gh = await mcp('gerar_com_fornecedor', { fornecedor: 'hook', idempotency_key: key() });
+  await waitState(gh.trabalho_id, ['generating']);
+  await sleep(400);
+  const img = await photo(975);
+  const raw = JSON.stringify({ id: `ext-${gh.tentativa_id}`, status: 'concluido', imagem_base64: img.toString('base64') });
   const ts = Math.floor(Date.now() / 1000);
-  const nonce = crypto.randomBytes(12).toString('hex');
-  const ok = await send(undefined, ts, nonce);
-  assert.equal(ok.status, 200, await ok.clone().text());
-  assert.equal((await send(undefined, ts, nonce)).status, 409, 'replay recusado');
-  assert.equal(attempt(g.tentativa_id).file_sha256, shaOf(out));
-  assert.equal((await mcp('consultar_trabalho_fotografico', { tentativa_id: g.tentativa_id })).estado_universal, 'awaiting_review');
+  const sig = crypto.createHmac('sha256', process.env.PROV_WEBHOOK_SECRET).update(`${ts}.${raw}`).digest('hex');
+  const hook = (s, t = ts) => fetch(`${base}/api/v1/producao-fotos/fornecedores/hook/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-chef-timestamp': String(t), 'x-chef-assinatura': s }, body: raw });
+  const badSig = await hook('00'.repeat(32));
+  assert.equal(badSig.status, 401, await badSig.clone().text());
+  assert.equal((await hook(sig, ts - 3600)).status, 401, 'carimbo antigo');
+  const okh = await hook(sig);
+  assert.equal(okh.status, 200, await okh.clone().text());
+  assert.equal((await hook(sig)).status, 409, 'repetição bloqueada');
+  const ch = await waitState(gh.trabalho_id, ['awaiting_review']);
+  assert.equal(ch.arquivo.sha256, shaHex(img));
+
+  await save({ id: 'quebrado', tipo: 'http_generico', modo: 'integrado', ativo: true, endpoint: `${F}/prov/500`, permitir_rede_local: true });
+  const used = windowUsed();
+  const gq = await mcp('gerar_com_fornecedor', { fornecedor: 'quebrado', idempotency_key: key() });
+  const cq = await waitState(gq.trabalho_id, ['generation_unknown', 'failed']);
+  assert.equal(cq.estado, 'generation_unknown');
+  assert.equal(windowUsed(), used + 1, 'resultado incerto não devolve saldo');
 });
 
-test('fornecedor pago nunca liga sem autorização de custo + custo máximo + orçamento', async () => {
-  const put = (b) => fetch(`${base}/api/v1/producao-fotos/fornecedores/openai`, { method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify(b) }).then((r) => r.json());
-  assert.equal((await put({ ativo: true })).codigo_erro, 'custo_nao_autorizado');
-  assert.equal((await put({ ativo: true, autorizar_custos: true })).codigo_erro, 'custo_nao_autorizado', 'sem custo máximo');
-  const on = await put({ ativo: true, autorizar_custos: true, custo_maximo_centavos: 50, custo_por_imagem_centavos: 30 });
-  assert.equal(on.ativo, true);
-  await fresh();
-  const g = await (await fetch(`${base}/api/v1/producao-fotos/integrado`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ fornecedor: 'openai', idempotency_key: key() }) })).json();
-  assert.equal(g.codigo_erro, 'orcamento_nao_configurado', 'sem orçamento nada é autorizado (e nenhuma chamada externa acontece)');
-  assert.equal((await put({ ativo: false })).ativo, false);
-});
-
-// ---------------------------------------------------------------- migração, diagnóstico, segurança
-test('migração 2.0: trabalho que "falhou" só por gerações não iniciadas (caso BVTT55) volta à fila sem autorização nova; backup criado', async () => {
-  const d = db.get();
-  const r = recipes.create({ title: 'Smoothie de morango teste', ingredients: 'morango\nleite', steps: 'Bata tudo.', status: 'published' }, adminId);
-  d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, attempts) VALUES ('pj_bvtt', ?, ?, 'Smoothie', 'failed', 4)").run(r.id, r.code);
-  const ins = d.prepare("INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, error_code) VALUES (?, 'pj_bvtt', ?, ?, ?, ?, ?)");
-  ins.run('pa_b1', r.code, 'h1', '2026-01-01 10:00:00', 'failed', 'GERACAO_NAO_INICIADA');
-  ins.run('pa_b2', r.code, 'h2', '2026-01-01 11:00:00', 'failed', 'GERACAO_NAO_INICIADA');
-  ins.run('pa_b3', r.code, 'h3', '2026-01-01 12:00:00', 'unknown', 'reserva_expirada');
-  ins.run('pa_b4', r.code, 'h4', '2026-01-02 12:00:00', 'failed', 'GERACAO_NAO_INICIADA');
-  const before = d.prepare('SELECT COUNT(*) n FROM photo_generation_attempts').get().n;
-  migrations.MIGRATIONS.find((m) => m.id === '2026_12_photo_engine').up(d);
-  const j = d.prepare("SELECT * FROM photo_jobs WHERE id = 'pj_bvtt'").get();
-  assert.equal(j.state, 'pending');
-  assert.equal(j.attempts, 1, 'só a tentativa que pode ter gerado algo continua contando para o máximo por receita');
-  assert.equal(j.last_error, 'sem_arquivo_recuperavel');
-  assert.equal(d.prepare("SELECT state FROM photo_generation_attempts WHERE id = 'pa_b3'").get().state, 'expired');
-  assert.equal(d.prepare('SELECT COUNT(*) n FROM photo_generation_attempts').get().n, before, 'nenhuma autorização criada ou apagada');
-  assert.ok(d.prepare("SELECT detail FROM photo_audit_logs WHERE event = 'migracao.sem_arquivo' AND job_id = 'pj_bvtt'").get().detail.includes('sem arquivo recuperável'));
-  const out = migrations.backup(d, 'teste');
-  assert.ok(fs.existsSync(out));
-  assert.equal(fs.statSync(out).mode & 0o777, 0o600);
-});
-
-test('diagnóstico universal por componente e logs/banco sem credenciais nem Base64', async () => {
+test('modo manual, diagnóstico por componente e configuração validada', async () => {
+  const code = db.get().prepare("SELECT code FROM recipes WHERE (cover IS NULL OR cover = '') AND code NOT IN (SELECT recipe_code FROM photo_jobs WHERE state NOT IN ('completed', 'failed', 'skipped')) LIMIT 1").get().code;
+  const used = windowUsed();
+  const res = await fetch(`${base}/api/v1/producao-fotos/v2/manual`, { method: 'POST', headers: { authorization: `Bearer ${adminKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ codigo_receita: code, fonte: b64(await nextImg()), avaliacao: AV_OK }) }).then((r) => r.json());
+  assert.equal(res.status, 'ok', JSON.stringify(res));
+  await waitState(res.trabalho_id, ['published']);
+  assert.equal(windowUsed(), used, 'foto anexada pelo administrador não é geração');
   const dg = await mcp('diagnosticar_producao_universal');
-  assert.equal(dg.status, 'ok');
-  for (const c of ['gateway_mcp', 'registro_fornecedores', 'fila_persistente', 'ingestao_universal', 'armazenamento', 'validacao_imagens', 'worker', 'publicacao', 'recuperacao', 'monitoramento']) assert.ok(dg.componentes[c], c);
-  assert.ok(dg.fornecedores.length >= 6);
-  const p = await mcp('listar_trabalhos_pendentes');
-  assert.equal(p.status, 'ok');
-  assert.ok('aguardando_avaliacao' in p.totais);
-  const d = db.get();
-  const dump = JSON.stringify([d.prepare('SELECT * FROM mcp_call_log').all(), d.prepare('SELECT * FROM photo_audit_logs').all(), d.prepare('SELECT * FROM photo_operations').all()]);
-  assert.ok(!dump.includes(adminKey));
-  assert.ok(!/iVBORw0KGgo[A-Za-z0-9+/]{200}/.test(dump), 'sem Base64 de imagem nos registros');
-  assert.ok(!dump.includes('whsec-teste-123456') && !dump.includes('segredo-local-123'));
-  // consultas repetidas sem progresso recebem backoff e aviso
-  const t = await tarefa();
-  let last;
-  for (let i = 0; i < 11; i++) last = await mcp('consultar_trabalho_fotografico', { trabalho_id: t.trabalho_id });
-  assert.ok(last.aviso_sem_progresso);
-  assert.ok(last.consultar_novamente_em_s >= 300);
-  // isolamento: não administradores não usam o motor
-  const u = auth.createUser({ email: 'autor@exemplo.com', name: 'Autor', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'author' });
-  const k = auth.createApiKey(u, 'autor').key;
-  const no = await mcp('obter_proxima_tarefa_fotografica', { idempotency_key: key() }, k);
-  assert.equal(no.status, 'negado');
+  for (const k of ['gateway_mcp', 'registro_fornecedores', 'fila_persistente', 'recebimento_universal', 'armazenamento_temporario', 'validacao_qualidade', 'worker', 'publicacao_transacional', 'recuperacao', 'monitoramento', 'limites']) assert.ok(dg.componentes[k], k);
+  assert.equal(dg.componentes.worker.neste_processo, true);
+  const bad = await fetch(`${base}/api/v1/producao-fotos/v2/configuracao`, { method: 'PUT', headers: { authorization: `Bearer ${adminKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ limite_global: 0 }) });
+  assert.equal(bad.status, 400);
+  assert.equal(db.get().prepare("SELECT COUNT(*) n FROM recipes WHERE status = 'published'").get().n, 40, 'nenhuma receita real foi excluída ou alterada indevidamente');
 });

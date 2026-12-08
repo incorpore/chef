@@ -85,6 +85,7 @@ test.before(async () => {
   await new Promise((r) => fake.once('listening', r));
   F = `http://127.0.0.1:${fake.address().port}`;
   db.open(DBFILE);
+  require('../src/photoconfig').set({ concorrencia: 1 }); // estes testes cobrem o modo de uma execução por vez (configurável)
   prod._test.now = () => Date.now() + offset;
   await startServer();
   const adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
@@ -102,7 +103,7 @@ test.before(async () => {
     ['i', 'Escondidinho', 'mandioca\ncarne-seca'], ['j', 'Pão de queijo', 'polvilho\nqueijo minas'], ['k', 'Torta de limão', 'limão\nbiscoito'], ['l', 'Arroz doce', 'arroz\ncanela'], ['m', 'Canjica', 'milho branco\namendoim'], ['n', 'Cuscuz', 'flocão\nsardinha']];
   list.forEach(([k, t, ing], i) => mk(k, t, ing, 1000 - i * 50));
 });
-test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('migração aplicada e ferramentas só para administradores', async () => {
   assert.ok(migrations.status(db.get()).every((m) => m.applied_at));
@@ -129,7 +130,7 @@ test('duas solicitações simultâneas: só uma recebe autorização; a mais pop
   S1 = ok[0];
   assert.equal(S1.codigo_receita, R.a.code, 'a capa existente e a duplicata (fubá) foram puladas');
   assert.equal(db.get().prepare('SELECT state, last_error FROM photo_jobs WHERE recipe_id = ?').get(R.fubaDup.id).state, 'skipped');
-  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'prompt_completo', 'prompt_geracao', 'prompt_negativo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'token_autorizacao', 'trabalho_id'].sort());
+  assert.deepEqual(Object.keys(S1).sort(), ['chave_idempotencia', 'codigo_receita', 'correlacao_id', 'hash_conteudo', 'ingredientes', 'instrucoes_fotograficas', 'modo_de_preparo', 'proximo_passo', 'reserva_expira_em', 'restricoes', 'status', 'tentativa_id', 'titulo', 'token_autorizacao', 'trabalho_id'].sort());
   assert.ok(S1.ingredientes.length && S1.modo_de_preparo.length && S1.restricoes.some((r) => /colagens/.test(r)));
   assert.equal((await mcp('obter_status_producao_fotografica', {})).tentativas_ultimas_6h, 1, 'a solicitação negada não conta');
 });
@@ -319,6 +320,7 @@ test('interrupção durante o upload + reinicialização do servidor: a publica�
   await new Promise((r) => server.close(r));
   db.close();
   db.open(DBFILE);
+  require('../src/photoconfig').set({ concorrencia: 1 }); // estes testes cobrem o modo de uma execução por vez (configurável)
   const rec = prod.startup();
   await startServer();
   assert.equal(rec.publicacoes_concluidas_do_arquivo_preparado, 1);

@@ -81,6 +81,7 @@ test.before(async () => {
   await new Promise((r) => fake.once('listening', r));
   F = `http://127.0.0.1:${fake.address().port}`;
   db.open(path.join(tmp, 'chef-test.db'));
+  require('../src/photoconfig').set({ concorrencia: 1 }); // modo de uma execução por vez (configurável)
   prod._test.now = () => Date.now() + offset;
   server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
@@ -99,7 +100,7 @@ test.before(async () => {
     db.get().prepare('UPDATE recipes SET views = ? WHERE id = ?').run(5000 - i * 100, r.id);
   });
 });
-test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.closeAllConnections?.(); server.close(); fake.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('ferramentas novas no tools/list: só concluir_fotografia declara openai/fileParams; registrar_resultado_geracao não', async () => {
   const list = await (await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${adminKey}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })).json();
@@ -191,10 +192,10 @@ test('interrupção logo após a geração (caso EEV7T8): retomada em outra conv
   // a receita não volta para a fila durante o período de graça
   const other = await solicitar();
   assert.notEqual(other.codigo_receita, s.codigo_receita);
-  // motor 2.0: outra geração em andamento NÃO bloqueia a retomada (retomar não gera nada; sem bloqueio global)
+  // com outra execução ativa, a retomada espera (uma execução por vez)
   const busy = await pendente({ codigo_receita: s.codigo_receita });
-  assert.equal(busy.proxima_acao, 'concluir_fotografia');
-  assert.ok(busy.credencial_retomada);
+  assert.equal(busy.proxima_acao, 'aguardar');
+  assert.equal(busy.credencial_retomada, null);
   assert.equal((await concluir(other, await newImg())).status, 'ok');
   // agora conclui com a imagem gerada na conversa original
   const img = await newImg();
@@ -236,7 +237,7 @@ test('mais de 24 h depois: a tentativa não é mais retomável e a receita volta
   await mcp('recuperar_trabalhos_interrompidos', {});
   const p = await pendente({ codigo_receita: s.codigo_receita });
   assert.equal(p.proxima_acao, 'solicitar_proxima_fotografia');
-  assert.match(p.instrucao, /expired|mais de 24 h/); // a recuperação expirou: a tentativa sem arquivo não é mais apresentada como retomável
+  assert.match(p.instrucao, /mais de 24 h/);
   assert.equal(p.credencial_retomada, null);
   const r = await mcp('concluir_fotografia', { ...ids(s), codigo_receita: s.codigo_receita, hash_conteudo: s.hash_conteudo, idempotency_key: s.chave_idempotencia, arquivo: file(await newImg()), ...AVAL_OK });
   assert.equal(r.status, 'negado');

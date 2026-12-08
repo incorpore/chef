@@ -1,415 +1,206 @@
-# Produção Fotográfica 2.0 — motor universal de imagens
+# Produção fotográfica — Universal Image Production Engine 2.0
 
-Este motor produz as capas das receitas do Chef. Ele não depende de nenhum fornecedor e o estado fica gravado no banco. Qualquer agente MCP pode usá-lo: ChatGPT, Claude, Gemini, n8n ou um script seu. O servidor controla a fila, as autorizações, os limites, a recepção, a avaliação e a publicação. Depois que o arquivo chega, **o servidor conclui sozinho**, mesmo que o agente se desconecte.
+Gera, recebe, avalia, processa e publica as capas das receitas com **qualquer** agente que fale MCP (ChatGPT, Claude,
+Codex, Gemini, n8n, agentes próprios) ou com um fornecedor configurado no servidor. O servidor é a fonte de verdade:
+fila, autorizações, limites, arquivos, avaliações e publicação ficam no banco e no armazenamento do Chef.
 
-> **O que o servidor não faz.** Ele não inicia nem continua uma execução de outro sistema. Também não lê arquivos privados do ChatGPT por meios não documentados. Gerações feitas fora deste fluxo não entram na contagem. A nota de avaliação é o julgamento de quem viu a imagem; não garante realismo de forma objetiva.
+> Versão do protocolo: `chef-photo/2` · transferência de arquivos: `chef-img/1` · tudo funciona com chamadas MCP comuns
+> (JSON Schema puro). O parâmetro `arquivo` com `openai/fileParams` continua disponível para o ChatGPT, mas nunca é obrigatório.
 
-- [Arquitetura](#arquitetura)
-- [Fluxo para agentes externos (MCP)](#fluxo-para-agentes-externos-mcp)
-- [Ferramentas MCP](#ferramentas-mcp)
-- [Modalidades de envio](#modalidades-de-envio)
-- [Estados](#estados)
-- [Limites e custos](#limites-e-custos)
-- [Fornecedores](#fornecedores)
-- [Avaliação de qualidade](#avaliação-de-qualidade)
-- [Worker e publicação](#worker-e-publicação)
-- [Recuperação e reconciliação](#recuperação-e-reconciliação)
-- [Diagnóstico](#diagnóstico)
-- [Segurança](#segurança)
-- [Códigos de erro](#códigos-de-erro)
-- [Implantação (Docker / ZimaOS)](#implantação-docker--zimaos)
-- [Exemplos e testes](#exemplos-e-testes)
-- [Compatibilidade testada](#compatibilidade-testada)
+## 1. Arquitetura
 
-## Arquitetura
-
-```
- Agente MCP (ChatGPT, Claude, n8n, script)   Painel (anexo manual)   Fornecedor integrado (ComfyUI, HTTP, API)
-          │  JSON-RPC /mcp  ·  REST /api/v1/producao-fotos/*         │                    │ polling / webhook HMAC
-          ▼                                                          ▼                    ▼
- ┌────────────────────────── Gateway MCP + REST (autenticação por escopo) ──────────────────────────┐
- │ photoengine.js — camada universal: tarefa, autorização, entrega, avaliação, consulta, diagnóstico │
- │ photoprod.js   — máquina de estados única, validada e auditada; limites; recuperação              │
- │ imgxfer.js     — ingestão universal (URL com proteção SSRF, Base64, fragmentos, PUT, arquivo_id)   │
- │ photoproviders — registro de fornecedores + adaptadores (interface comum)                         │
- │ photoworker.js — fila persistente (SQLite) com lease, heartbeat, idempotência, nova tentativa     │
- └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-          ▼ armazenamento temporário (data/) → validação → marca-d'água → WebP 1536×1024 → publicação em transação
-```
-
-| Componente | Onde está | O que faz |
+| Componente | Onde | O que faz |
 |---|---|---|
-| Gateway MCP universal | `src/mcp.js`, `src/mcp-photoengine.js` | Ferramentas em JSON Schema puro. `_meta.openai/fileParams` só aparece em `entregar_fotografia` e é opcional. |
-| Registro de fornecedores | `src/photoproviders.js`, tabela `photo_providers` | Configuração, limites, custo, segredos (arquivo 0600) e adaptadores. |
-| Fila persistente | tabela `photo_operations` | Sobrevive a reinícios. Usa lease de 120 s, heartbeat de 30 s, `idempotency_key` única e espera crescente entre tentativas. |
-| Ingestão universal | `src/imgxfer.js` | Sete modalidades, com o mesmo conjunto de validações para todas. |
-| Armazenamento temporário | `data/photoprod/originals`, `data/imgxfer` | Guarda o original da tentativa. Transferências incompletas expiram e são limpas. |
-| Validação de imagem | `imgxfer` + `photoprod` | Confere formato real, integridade, limite de pixels, proporção 3:2 e repetição (SHA-256 e hash perceptual). |
-| Worker | `src/photoworker.js` | Processa a fila com o cliente desconectado; manutenção periódica. |
-| Publicação transacional | `photoprod.publishCore` | Publica só se a receita continua sem capa, com confirmação no banco. |
-| Recuperação e reconciliação | `photoprod.recover`, `photoworker.reconcile` | Cuida de reservas vencidas, leases vencidos, reinícios e gerações desconhecidas. |
-| Monitoramento e auditoria | `photo_audit_logs`, `mcp_call_log`, Painel | Registra cada transição com ator e detalhe, sem segredos. |
+| Universal MCP Gateway | `src/mcp.js`, `src/mcp-photoengine.js`, `src/mcp-transfer.js` | Ferramentas MCP (JSON Schema) → API REST `/api/v1/producao-fotos/v2/*` e `/api/v1/imagens/*` |
+| Image Provider Registry | `src/photoengine.js` (cadastro), `src/photoproviders.js` (adaptador) | Fornecedores com modo, endpoint, credencial (nome de variável de ambiente), limites, orçamento, timeout, callback/consulta |
+| Persistent Job Queue | `photo_jobs`, `photo_generation_attempts`, `photo_operations` | Trabalhos, tentativas (autorizações) e operações do worker; sobrevive a reinícios |
+| Universal Image Ingestion | `src/imgxfer.js` | URL https (SSRF/DNS rebinding), Base64/Data URI, fragmentos com SHA-256, upload HTTP assinado, `arquivo_id`, arquivo do ChatGPT — tudo converge para o mesmo serviço |
+| Temporary Asset Storage | `data/img-inbox`, `data/img-transfers`, `data/photo-originals`, `data/photo-staging` | Bytes persistidos ANTES de qualquer mudança de estado; cota, expiração e limpeza |
+| Image Quality Validation | `photoprod.validateReview` + `registrar_avaliacao_imagem` | Notas 30/25/15/10/10/5/5, mínimo 95, rejeições obrigatórias; avaliação vinculada ao SHA-256 do arquivo |
+| Background Processing Worker | `src/photoengine.js` (`start/tick`) | Lease, heartbeat, idempotência, backoff; publica com o cliente desconectado; retoma após reinício |
+| Transactional Publishing Engine | `photoprod.publishCore` | Orientação, 3:2 sem deformar, marca-d'água oficial (uma vez), WebP, SHA-256 e hash perceptual, publicação atômica que nunca sobrescreve capa |
+| Recovery and Reconciliation | `reconcile()` + `photoprod.recover()` | Reservas vencidas, leases vencidos, publicações pela metade, prazo de recuperação |
+| Monitoring and Audit | `photo_audit_logs`, `mcp_call_log`, `diagnosticar_producao_universal`, painel | Toda transição registrada, sem credenciais |
 
-## Fluxo para agentes externos (MCP)
+Nada exige GPU, Redis ou serviço pago. Tudo roda no mesmo container (SQLite + sistema de arquivos).
 
-```
-descobrir_capacidades_fotograficas            (uma vez; público)
-obter_proxima_tarefa_fotografica              → trabalho_id, tentativa_id, credencial, prompt_geracao, prompt_negativo, prazo
-autorizar_geracao_fotografica                 → consome 1 autorização (limite de 5 por 6 h)
-  … o agente gera UMA imagem com o prompt (horizontal 3:2, 1536×1024) …
-entregar_fotografia (arquivo + avaliação)     → o servidor guarda, confere o hash, aplica a avaliação e põe na fila de publicação
-consultar_trabalho_fotografico                (opcional; respeite consultar_novamente_em_s)
-```
+## 2. Estados universais
 
-- **A reserva não depende da sessão MCP.** `trabalho_id`, `tentativa_id` e `credencial` valem em outra conversa, em outro cliente ou depois de um reinício. A credencial é de uso restrito àquele trabalho e o servidor guarda só o hash dela.
-- **Reservar não é autorizar.** `obter_proxima_tarefa_fotografica` só reserva e não consome nada. Só `autorizar_geracao_fotografica` consome. Ela é atômica e idempotente: chamar de novo devolve a mesma autorização sem contar outra vez.
-- **Uma geração por autorização.** Se a imagem não ficou boa, ela é registrada como reprovada e a receita volta para a fila de novas tentativas. Gerar outra exige uma nova autorização.
-- Se o agente parou depois de gerar, outra execução pode entregar **a mesma imagem** com os mesmos ids. O arquivo precisa ser reenviado, porque o servidor não busca arquivos do ChatGPT pelo `file_id`.
-- **Sem avaliação na entrega**, a imagem fica em `awaiting_review`. Outro agente autorizado, ou o administrador no painel, pode avaliá-la depois. A avaliação fica vinculada ao `sha256_arquivo`.
+`queued → reserved → authorized → generating → (receiving) → awaiting_review → approved → processing → publishing → published`
 
-As ferramentas antigas continuam funcionando, incluindo o fluxo do ChatGPT `solicitar_proxima_fotografia` → `concluir_fotografia`. Veja [MCP-IMAGENS.md](MCP-IMAGENS.md).
+Desvios: `awaiting_upload` (geração registrada, arquivo ainda não chegou), `generation_unknown` (resultado incerto: a
+autorização continua contada), `expired` (reserva sem autorização venceu; volta para a fila sem custo), `rejected`,
+`retry_wait`, `failed`, `cancelled` (receita excluída, despublicada ou que ganhou capa por outro meio), `manual_review`.
 
-## Ferramentas MCP
+Regras:
 
-| Ferramenta | Acesso | Parâmetros (\* obrigatório) | Consome autorização? |
-|---|---|---|---|
-| `descobrir_capacidades_fotograficas` | público | — | não |
-| `obter_proxima_tarefa_fotografica` | admin | `idempotency_key`\* | não (só reserva) |
-| `autorizar_geracao_fotografica` | admin | `trabalho_id`\*, `tentativa_id`\*, `credencial`\*, `fornecedor` | **sim (1)** |
-| `entregar_fotografia` | admin | `trabalho_id`\*, `tentativa_id`\*, `credencial`\*, `fonte` \| `arquivo_id` \| `arquivo`, `avaliacao`, `publicar`, `aguardar_s`, `cliente` | não |
-| `receber_imagem_universal` | admin | `fonte`, `idempotency_key`, `cliente` | não |
-| `registrar_avaliacao_imagem` | admin | `tentativa_id`\*, `sha256_arquivo`\*, `notas`\*, `nota_total`\*, `fidelidade_confirmada`\*, `justificativa`\*, `rejeicoes_obrigatorias`, `resultado`, `solicitar_publicacao` | não |
-| `solicitar_publicacao_imagem` | admin | `tentativa_id`\* | não (devolve `operacao_id` na hora) |
-| `consultar_trabalho_fotografico` | admin | `operacao_id` \| `trabalho_id` \| `tentativa_id` \| `codigo_receita` | não |
-| `listar_trabalhos_pendentes` | admin | `categoria`, `limite` | não |
-| `reconciliar_trabalhos_fotograficos` | admin | — | não |
-| `diagnosticar_producao_universal` | admin | — | não |
+- **Gerada** só com confirmação do fornecedor ou evidência do arquivo. **Recebida** só com bytes persistidos e SHA-256 conferido.
+  **Publicada** só com confirmação no banco (capa gravada e arquivo final conferido no disco).
+- Reserva, autorização e recebimento são etapas separadas.
+- Trabalho parado nunca bloqueia o catálogo: a concorrência é configurável (padrão 3) e reservas/autorizações expiram sozinhas.
 
-Formato das respostas: as ferramentas devolvem `structuredContent`. Quando o servidor **recusa** um pedido (por limite, estado inválido ou hash divergente), a resposta traz `status: "negado"`, `codigo_erro` e uma mensagem em português, com `isError: false`. Isso é uma resposta de negócio, não uma falha. Falhas internas vêm com `isError: true` e um `correlacao_id`. Sempre confira `status`.
+## 3. Fluxo pelo MCP (modo externo)
 
-O mesmo fluxo existe por REST, em `/api/v1/producao-fotos/` (com `Authorization: Bearer <chave>`):
+1. `descobrir_capacidades_fotograficas`
+2. `obter_proxima_tarefa_fotografica { idempotency_key }` → `trabalho_id`, `tentativa_id`, `credencial`, prompt, prompt negativo,
+   hash do conteúdo, prazo (15 min), modalidades. **Não consome limite.**
+3. `autorizar_geracao_fotografica { trabalho_id, tentativa_id, credencial, idempotency_key }` → **conta 1 no limite**.
+   Repetir (mesma ou outra chave) nunca cria segunda autorização para a mesma tentativa.
+4. Gere **uma** imagem no seu gerador.
+5. `entregar_fotografia { trabalho_id, tentativa_id, credencial, fonte | arquivo_id | arquivo, avaliacao, idempotency_key }`
+   → devolve na hora `estado` e `operacao_id`. O worker publica sozinho.
+6. `consultar_trabalho_fotografico { trabalho_id | operacao_id | codigo_receita }` quando quiser.
 
-- `POST tarefa`, `autorizar`, `entregar`, `avaliar-imagem` e `reconciliar`;
-- `POST publicacao` (responde 202);
-- `GET consulta`, `pendencias` e `diagnostico-universal`;
-- `GET capacidades` (público).
+Fluxo em etapas (equivalente): `receber_imagem_universal` (com `trabalho_id`/`tentativa_id`/`credencial` para vincular) →
+`registrar_avaliacao_imagem { arquivo_sha256, … }` → `solicitar_publicacao_imagem`.
 
-Os detalhes estão em `/api/docs` (OpenAPI).
+Arquivos grandes: `iniciar_transferencia_imagem` (com `trabalho_id`) → `enviar_fragmento_imagem` (≤ 128 KiB, qualquer
+ordem, repetir é seguro) → `consultar_transferencia_imagem` (retomada) → `finalizar_transferencia_imagem` → `entregar_fotografia { arquivo_id }`.
 
-## Modalidades de envio
+### Se a conversa parar no meio
 
-| | Modalidade | Como | Observação |
-|---|---|---|---|
-| A | Arquivo do ChatGPT | parâmetro `arquivo` (`openai/fileParams`) | Só funciona em clientes que suportam essa extensão. |
-| B | URL HTTPS | `fonte: {tipo:'url', url}` | Proteção SSRF: bloqueia IPs privados, reservados e de link-local; verifica o DNS no momento da conexão; segue no máximo 4 redirecionamentos, todos verificados. |
-| C | Base64 | `fonte: {tipo:'base64', dados, mime_type}` | Recomendado até cerca de 1 MB por chamada. |
-| D | Fragmentos | `iniciar_transferencia_imagem` → `enviar_fragmento_imagem` (≤ 128 KiB, SHA-256 por fragmento, qualquer ordem) → `finalizar_transferencia_imagem` | Retomável depois de quedas e reinícios; mostra os fragmentos pendentes. |
-| E | Upload HTTP | `iniciar_transferencia_imagem` com `modo:'http'` → `PUT` na URL assinada, de uso único e curta duração | A URL completa nunca vai para os logs. |
-| F | Id interno | `arquivo_id` devolvido por uma transferência ou por `receber_imagem_universal` | — |
-| G | Extensões MCP de arquivo | **Não implementada.** | O protocolo MCP ainda não tem um padrão oficial de envio de arquivos; nada é anunciado sem negociação. |
+A credencial não depende da sessão MCP. Qualquer cliente pode continuar:
+`listar_trabalhos_pendentes { estado: "aguardando_arquivo" }` → `entregar_fotografia` com a **mesma** imagem.
+Se a autorização venceu (45 min), o trabalho aparece como `generation_unknown`; a entrega ainda é aceita, sem nova
+autorização, até o fim do prazo de recuperação (24 h). Depois disso a tentativa vira `arquivo_irrecuperavel`: o
+diagnóstico deixa de sugerir recuperar uma imagem cuja existência nunca foi confirmada e a receita segue elegível.
 
-Todas as modalidades passam pelas mesmas validações. O servidor nunca confia no que o agente declara: o tipo é detectado pelos bytes e o SHA-256 é recalculado.
+### Avaliação
 
-## Estados
+Notas: fidelidade 0–30, realismo 0–25, texturas 0–15, aparência apetitosa 0–10, iluminação 0–10, composição 0–5,
+ausência de artefatos 0–5. Aprovação: total ≥ 95, `fidelidade_confirmada: true` e nenhuma rejeição obrigatória (prato
+incorreto, ingredientes incompatíveis, montagem, colagem, imagem repetida, texto indesejado, artefatos evidentes).
+A avaliação vale para o SHA-256 exato do arquivo recebido. Sem credencial, fica registrada como **avaliador independente**
+(outro agente autorizado). Sem avaliação, a imagem espera: o worker nunca inventa uma. É um julgamento qualitativo,
+não uma garantia objetiva de realismo.
 
-O estado universal (`estado_universal`) é calculado a partir do trabalho, da tentativa, da operação ativa e da transferência aberta. Os estados internos continuam em `photoprod.js`, onde cada transição é validada e registrada em `photo_audit_logs`.
+## 4. Ferramentas MCP
 
-| Estado | Significado |
+| Ferramenta | Uso |
 |---|---|
-| `queued` | Na fila. |
-| `reserved` | Reservado, ainda sem autorização. |
-| `authorized` | Geração autorizada. |
-| `generating` | Gerando (fornecedor integrado). |
-| `awaiting_upload` | Autorizado, aguardando o envio do arquivo. |
-| `generation_unknown` | Autorizado, mas sem evidência de resultado. Pode ser retomado com a imagem, se ela existir, dentro de 24 h. |
-| `receiving` | Transferência em andamento. |
-| `received` | Bytes guardados e hash confirmado. |
-| `awaiting_review` | Aguardando avaliação. |
-| `approved` | Aprovada. |
-| `rejected` | Reprovada. |
-| `processing` | Na fila interna do worker. |
-| `publishing` | Publicação em transação. |
-| `published` | Publicada, com confirmação no banco. |
-| `retry_wait` | Aguardando uma nova tentativa, com espera crescente. |
-| `failed` | Falhou. |
-| `expired` | Expirada. |
-| `cancelled` | Cancelada. |
-| `manual_review` | Precisa de revisão humana. |
+| `descobrir_capacidades_fotograficas` | Modalidades, formatos, limites, estados, modos, exemplos |
+| `obter_proxima_tarefa_fotografica` | Reserva (sem autorização) |
+| `autorizar_geracao_fotografica` | Autorização atômica, com limites |
+| `receber_imagem_universal` | Recebe e persiste (vínculo opcional ao trabalho) |
+| `registrar_avaliacao_imagem` | Avaliação ligada ao hash |
+| `solicitar_publicacao_imagem` | Enfileira a publicação; devolve `operacao_id` |
+| `entregar_fotografia` | Recebe + avalia + enfileira em uma chamada (preferencial) |
+| `consultar_trabalho_fotografico` | Estado, progresso, arquivo, avaliação, operação, erros, próxima ação |
+| `listar_trabalhos_pendentes` | Por estado ou grupo |
+| `reconciliar_trabalhos_fotograficos` | Recuperação e reconciliação |
+| `diagnosticar_producao_universal` | Diagnóstico por componente |
+| `gerar_com_fornecedor` | Modo integrado |
+| `iniciar/enviar/consultar/finalizar/cancelar_transferencia_imagem` | Fragmentos MCP e upload HTTP |
 
-Regras de evidência:
+As ferramentas anteriores (`solicitar_proxima_fotografia`, `concluir_fotografia`, `concluir_fotografia_universal`,
+`publicar_fotografia_validada` etc.) continuam funcionando, com as mesmas regras e o mesmo limite.
 
-- Uma imagem só conta como **gerada** quando há evidência dela (arquivo ou resposta do fornecedor).
-- Ela só conta como **recebida** depois que os bytes estão persistidos e o SHA-256 foi conferido.
-- Ela só conta como **publicada** depois da confirmação no banco.
-- Uma geração desconhecida sem arquivo **nunca** é apresentada como imagem recuperável. Depois do prazo de retomada, ela vira `expired`.
+## 5. Limites (Painel → Produção de fotos → Limites e prazos, ou `PUT /producao-fotos/v2/configuracao`)
 
-## Limites e custos
-
-Configure em Painel → Produção de fotos → Limites, ou com `PUT /api/v1/producao-fotos/limites`:
-
-| Chave | Padrão | Significado |
+| Chave | Padrão | |
 |---|---|---|
-| `limite_global` / `janela_horas` | 5 / 6 | Autorizações por janela móvel. |
-| `limite_por_conta` | 0 (desligado) | Limite por usuário dentro da janela. |
-| `concorrencia` | 1 | Gerações ocupando o gerador ao mesmo tempo. Uma imagem já recebida **não** bloqueia nada. |
-| `intervalo_minimo_min` | 0 | Intervalo mínimo entre autorizações. |
-| `orcamento_diario_centavos` / `orcamento_mensal_centavos` | 0 | Orçamento. Fornecedor pago com orçamento 0 = bloqueado. |
-| `max_tentativas` | 4 | Tentativas por receita. |
-| `espera_avaliacao_h` | 72 | Prazo para uma imagem guardada sem avaliação ir para revisão manual. |
-| `automatico_fornecedor` | vazio | Fornecedor integrado que o worker usa sozinho; quando vazio, isso fica desligado. |
-
-Cada fornecedor também pode ter um limite próprio (`limite`, `janela_horas`).
-
-- **Toda autorização conta**, inclusive as de resultado desconhecido. Nada é devolvido quando o resultado é incerto.
-- Transferência, avaliação, recuperação, reenvio e publicação não consomem autorização.
-- O anexo manual pelo painel não é uma geração e não conta.
-- Nenhum ponto do código contorna o limite: a verificação e a gravação acontecem dentro da mesma transação `BEGIN IMMEDIATE`.
-
-## Fornecedores
-
-| id (semente) | Tipo | Modalidade | Estado inicial |
-|---|---|---|---|
-| `mcp_externo` | Agente MCP externo | externo | ligado |
-| `manual` | Anexo pelo painel | manual | ligado |
-| `comfyui` | ComfyUI local | integrado (polling) | desligado |
-| `http_generico` | Serviço HTTP próprio | integrado (resposta direta, polling ou webhook) | desligado |
-| `openai` | API compatível com OpenAI Images (**paga**) | integrado | desligado |
-| `google` | Google Imagen (**pago**) | integrado | desligado |
-
-**Interface comum dos adaptadores:**
-
-- `generate({prompt, negative, provider, secret, timeoutMs, callbackUrl})` → `{image}` ou `{externalId, pollAfterS}`;
-- `poll({externalId, …})` → `{image}`, `{pending}` ou `{failed}`;
-- `webhook(body)`, opcional.
-
-**Configuração** (Painel → Fornecedores → Configurar, ou `PUT /api/v1/producao-fotos/fornecedores/:id`):
-
-- `nome`, `endpoint`, `endpoint_consulta` (com `{id}`), `modelo`, `resolucao`, `parametros` (JSON);
-- `timeout_s`, `tentativas`, `intervalo_consulta_s`, `callback`, `consulta`;
-- `custo_por_imagem_centavos`, `custo_maximo_centavos`, `limite`, `janela_horas`, `ativo`, `autorizar_custos`.
-
-**Segredos:**
-
-- `chave_api` e `segredo_webhook` são somente escrita. Ficam em `data/photo-provider-secrets.json` (modo 0600) ou nas variáveis `PHOTO_PROVIDER_<ID>_KEY` e `PHOTO_PROVIDER_<ID>_WEBHOOK_SECRET`.
-- Nunca aparecem em respostas, logs ou no painel. O painel mostra só "🔑 chave configurada".
-
-**Fornecedores pagos** só funcionam quando há ao mesmo tempo `autorizar_custos`, um custo máximo por imagem e um orçamento configurado. Sem isso, a ativação é recusada (402) e nada é chamado. Por padrão, nenhuma API paga é chamada.
-
-**Regras de segurança dos fornecedores:**
-
-- O endpoint precisa ser http(s) sem credenciais na URL.
-- Fornecedores pagos exigem https.
-- Redirecionamentos são recusados.
-- Respostas acima de 25 MB são recusadas.
-- Imagens devolvidas por URL de outro domínio passam pela proteção SSRF.
-
-**Serviço HTTP próprio (`http_generico`):**
-
-- Recebe um `POST {prompt, prompt_negativo, largura, altura, parametros, callback_url?}`.
-- Responde com `{imagem_base64}`, `{url}` ou `{id}` (assíncrono).
-- No caso assíncrono, o worker consulta `endpoint_consulta`.
-- Para usar webhook, o serviço chama `POST /api/v1/producao-fotos/webhook/<id>` com os cabeçalhos:
-  - `x-chef-timestamp` (em segundos Unix, janela de 5 min);
-  - `x-chef-nonce` (16 a 100 caracteres, uso único);
-  - `x-chef-signature: sha256=<hex>`, com HMAC-SHA256 calculado sobre `"<timestamp>." + corpo bruto`.
-- Um replay é recusado (409).
-
-**ComfyUI:** em `parametros.workflow` vai o grafo da API do ComfyUI, com os marcadores `{{prompt}}`, `{{negativo}}` e `{{semente}}`. O worker envia o grafo para `/prompt`, consulta `/history/{id}` e baixa a imagem por `/view`.
-
-Imagens 16:9 ou quadradas são recortadas para 3:2 pelo centro. Larguras abaixo de 1200 px são recusadas (`resolucao_insuficiente`).
-
-## Avaliação de qualidade
-
-| Critério | Peso |
-|---|---|
-| Fidelidade à receita | 30 |
-| Realismo | 25 |
-| Texturas | 15 |
-| Aparência apetitosa | 10 |
-| Iluminação | 10 |
-| Composição | 5 |
-| Ausência de artefatos | 5 |
-
-**Regras de aprovação:**
-
-- Aprovação só com **≥ 95**, `fidelidade_confirmada: true`, nenhuma rejeição obrigatória e uma justificativa de pelo menos 20 caracteres.
-- Rejeições obrigatórias: prato incorreto, colagem, montagem, ingredientes incompatíveis, imagem repetida, texto e artefatos evidentes.
-- O servidor recusa notas incoerentes (soma diferente do total) e aprovações impossíveis.
-
-**Vínculo com o arquivo:**
-
-- A avaliação fica vinculada ao `sha256` do arquivo guardado.
-- Se o arquivo for outro, a avaliação é recusada (`hash_divergente`).
-- O worker **nunca inventa** uma avaliação: sem avaliação, nada é publicado.
-
-A imagem final é horizontal 3:2, convertida para WebP de 1536×1024 sem metadados e com a marca-d'água oficial aplicada uma única vez. O original fica guardado.
-
-## Worker e publicação
-
-O worker começa junto com o servidor (`server.js`) e processa `photo_operations`:
-
-- **`publicar`**:
-  - Antes de publicar, confere de novo o estado, se a receita ainda existe e se o conteúdo da receita não mudou depois da aprovação.
-  - **Se a receita já tem capa, ele para sem trocar** (`capa_existente`).
-  - A publicação é feita em transação e confirmada no banco.
-  - Quando a falha é definitiva, a operação vai para `manual_review`; o painel tem o botão "Reenviar".
-- **`gerar`**: chama o fornecedor integrado.
-  - Uma falha com o pedido já enviado e sem resposta clara vira `unknown` e conta no limite.
-  - Se o fornecedor recusou explicitamente ou o pedido não chegou, vira `failed`.
-- **`consultar`**: faz o polling de pedidos assíncronos até o prazo.
-- **Manutenção**: roda a cada minuto. Recupera reservas, confere a integridade dos originais guardados, limpa transferências expiradas e opcionalmente aciona o fornecedor automático.
-
-**Concorrência e idempotência:**
-
-- Um lease (120 s) com heartbeat garante um único processador por operação.
-- A `idempotency_key` impede publicar duas vezes (`pub_<tentativa>`).
-- Na partida, as operações `running` deste host voltam para a fila.
-
-## Recuperação e reconciliação
-
-`reconciliar_trabalhos_fotograficos` (também roda sozinho na partida e periodicamente):
-
-- **Reserva vencida sem autorização**: volta para a fila sem consumir nada.
-- **Imagem já guardada** (gerada ou aprovada) **não expira** com a reserva:
-  - aguarda até `espera_avaliacao_h`;
-  - depois vai para `manual_review`, com o arquivo intacto.
-- **Geração desconhecida ou interrompida sem arquivo**:
-  - pode ser retomada com a mesma imagem por 24 h;
-  - depois vira `expired`, sem bloquear a fila e sem devolver a autorização.
-- **Publicação interrompida** (`uploading`) com o original guardado: volta para `approved` e é publicada de novo pela fila. A publicação é idempotente e não duplica.
-- **Lease vencido**: a operação volta para a fila.
-- **Arquivo guardado que desapareceu do disco**: vai para `manual_review` (`arquivo_perdido`). O servidor nunca finge que a imagem existe.
-
-Uma receita com geração desconhecida **não bloqueia** as outras. A concorrência considera só as tentativas realmente na etapa de geração.
-
-### Migração `2026_12_photo_engine` e o caso BVTT55
-
-**Backup e preservação:**
-
-- Antes de aplicar a migração, o servidor faz um backup (`VACUUM INTO data/backups/antes-2026_12_photo_engine-<data>.sqlite`, modo 0600).
-- Todos os trabalhos, tentativas, avaliações e o histórico são preservados.
-
-**Trabalhos que nunca tiveram arquivo:** são trabalhos em `failed` de receitas publicadas sem capa em que todas as tentativas:
-
-- foram recusas sem prompt explícito (`GERACAO_NAO_INICIADA`), ou
-- tiveram reserva expirada sem resultado.
-
-O que acontece com eles:
-
-- voltam para a fila (`pending`, com `last_error = sem_arquivo_recuperavel`);
-- tentativas desconhecidas com mais de 24 h viram `expired`;
-- não se cria nenhuma autorização artificial e o histórico de autorizações é mantido.
-
-É o caso do **BVTT55 — Smoothie de morango**. A causa original era que a tarefa não trazia um prompt de geração explícito e o gerador recusava. Agora toda tarefa traz `prompt_geracao`, `prompt_negativo` e `prompt_completo`.
-
-## Diagnóstico
-
-`diagnosticar_producao_universal` (ou `GET /api/v1/producao-fotos/diagnostico-universal`; também está no painel) mostra:
-
-- o estado de cada componente (gateway MCP, fornecedores, fila persistente, ingestão, armazenamento, validação, worker com heartbeat, publicação, recuperação e monitoramento);
-- os limites e o saldo;
-- as falhas por fornecedor em 7 dias;
-- os custos do dia e do mês;
-- os trabalhos por estado universal;
-- as operações com falha ou presas;
-- a próxima ação recomendada.
-
-`consultar_trabalho_fotografico` evita repetição sem progresso:
-
-- devolve `consultar_novamente_em_s`, com espera crescente de 5 s a 10 min;
-- a partir da 10ª consulta idêntica sem mudança de estado, devolve também `aviso_sem_progresso`.
-
-Logs:
-
-- `docker logs chef 2>&1 | grep mcp.chamada` mostra uma linha JSON por chamada MCP, sem segredos;
-- `photo_audit_logs` guarda o histórico de cada trabalho;
-- no painel: Produção de fotos → Tentativas, Operações do worker e Erros recentes.
-
-## Segurança
-
-**Acesso e credenciais:**
-
-- As ferramentas de escrita exigem uma chave de administrador. A única ferramenta pública é `descobrir_capacidades_fotograficas`.
-- A credencial da tarefa é aleatória (256 bits) e o banco guarda só o SHA-256 dela.
-- Não existe endpoint público de upload sem autenticação. A URL de PUT é assinada, de uso único e expira.
-- Os logs não registram tokens, chaves nem URLs assinadas completas. O E2E verifica isso.
-
-**Validação dos arquivos:**
-
-- O tipo é detectado pelos bytes reais.
-- Limites: 20 MB por arquivo (configurável) e 50 megapixels por imagem, o que protege contra bombas de descompressão.
-- A proporção e a resolução são conferidas.
-- O SHA-256 é recalculado e há SHA-256 por fragmento.
-- Repetições são recusadas por hash exato e por hash perceptual.
-- Os ids de arquivo são validados contra path traversal.
-
-**Rede:**
-
-- Proteção SSRF em URLs de imagem: bloqueia IPs privados, de loopback, de link-local e reservados, inclusive depois de redirecionamentos.
-- Webhooks usam HMAC, janela de 5 min e nonce de uso único.
-- Há limite de taxa nas rotas sensíveis.
-
-**Publicação:**
-
-- A publicação é feita em transação.
-- O servidor nunca substitui uma capa existente.
-- A `idempotency_key` evita duplicidade.
-
-## Códigos de erro
-
-| Código | Quando |
-|---|---|
-| `limite_janela`, `limite_fornecedor`, `limite_conta`, `intervalo_minimo` | Um limite foi atingido. A resposta traz `proxima_autorizacao_disponivel`. |
-| `orcamento_nao_configurado`, `orcamento_diario`, `orcamento_mensal`, `custo_nao_autorizado` | Problema de custo com um fornecedor pago. |
-| `reserva_invalida`, `token_invalido`, `reserva_expirada` | A credencial da tarefa não vale. |
-| `nao_autorizada` | Entrega sem autorização de geração. |
-| `proporcao_invalida`, `resolucao_insuficiente` | A imagem não é 3:2 ou tem menos de 1200 px. |
-| `arquivo_divergente`, `hash_divergente` | Arquivo diferente do já guardado, ou avaliação de outro arquivo. |
-| `arquivo_nao_recebido` | Tentativa de avaliar antes de o arquivo chegar. |
-| `sem_aprovacao`, `avaliacao_de_outro_arquivo` | Pedido de publicação sem uma aprovação válida. |
-| `capa_existente` | A receita já tem capa. Nada é trocado. |
-| `imagem_repetida` | A imagem é igual ou quase igual a uma já usada. |
-| `producao_pausada` | Um administrador pausou a produção. |
-| `fornecedor_timeout`, `fornecedor_indisponivel`, `fornecedor_erro_servidor`, `fornecedor_limite`, `fornecedor_recusou`, `resposta_invalida` | Falhas de fornecedor integrado. |
-| `webhook_assinatura`, `webhook_expirado`, `webhook_nonce`, `webhook_repetido` | Webhook recusado. |
-
-## Implantação (Docker / ZimaOS)
-
-1. Atualize a imagem `ghcr.io/incorpore/chef:latest` (no ZimaOS: App → Atualizar, ou `docker pull` + recriar o contêiner). Mantenha o mesmo volume de `/app/data`.
-2. Na primeira partida, a migração `2026_12_photo_engine` faz o backup automático em `data/backups/` e cria as tabelas novas. Confira o log da partida.
-3. O worker começa sozinho, sem precisar de Redis, GPU ou serviço externo. A variável opcional `PHOTO_WORKER_TICK_MS` define o intervalo do laço (padrão 2000).
-4. Reconecte os clientes MCP para recarregar a lista de ferramentas:
-   - **ChatGPT**: Configurações → Conectores → Chef → **Atualizar** (ou remova e adicione de novo).
-   - **Claude**: reconecte o conector.
-   - **Outros clientes**: chamem `tools/list` de novo.
-5. No painel, abra Produção de fotos → "Motor 2.0" e confira se todos os componentes estão ✅.
-
-## Exemplos e testes
-
-| Arquivo | O que é |
-|---|---|
-| `examples/chef-producao-cliente.mjs` | Cliente MCP de referência em Node.js, sem dependências. Faz tarefa → autorizar → fragmentos → entregar → acompanhar. |
-| `examples/chef_producao_cliente.py` | O mesmo cliente em Python, só com a biblioteca padrão. |
-| `examples/n8n-chef-producao.json` | Modelo de workflow n8n que usa a API REST. Inclui um nó de gerador para você substituir pelo seu. |
-| `test/photoengine.test.js` | 24 testes de resistência (`npm test`). Um cliente MCP genérico, sem fileParams, passa por todas as modalidades. Os fornecedores falsos são locais. |
-| `scripts/e2e-producao-fotos.mjs` | E2E com o processo real `node server.js`, o **SDK oficial** `@modelcontextprotocol/sdk`, os dois clientes de referência, REST, `kill -9` e reinício. Usa um banco temporário. |
-
-Para rodar o E2E:
+| `limite_global` / `janela_horas` | 5 / 6 | autorizações em qualquer janela móvel |
+| `concorrencia` | 3 | trabalhos ativos ao mesmo tempo |
+| `intervalo_minimo_segundos` | 0 | entre autorizações |
+| `limite_por_conta` | 0 | por conta, na janela (0 = sem) |
+| `max_tentativas` | 4 | por receita |
+| `orcamento_diario_centavos` / `orcamento_mensal_centavos` | 0 | só com fornecedores que têm custo |
+| `reserva_minutos` / `autorizacao_minutos` | 15 / 45 | prazos |
+| `recuperacao_horas` | 24 | entrega sem nova geração |
+| `worker_intervalo_ms` / `worker_lease_segundos` / `operacao_max_execucoes` | 2000 / 120 / 6 | worker |
+| `consultas_sem_progresso` | 30 | modo integrado |
+
+Contabilização: atômica (transação `BEGIN IMMEDIATE`). Toda autorização conta, inclusive falha e resultado desconhecido;
+nenhuma devolve saldo. Transferência, avaliação, recuperação e publicação de imagem existente não consomem nada.
+Foto anexada manualmente pelo administrador não é geração e não conta. Gerações feitas fora do Chef não chegam ao
+servidor e não podem ser contadas.
+
+## 6. Fornecedores
+
+Cadastro em `POST /api/v1/producao-fotos/v2/fornecedores` (ou no painel). Campos: `id`, `nome`, `tipo`
+(`mcp_externo`, `http_generico`, `openai`, `google`, `comfyui`, `local`, `personalizado`), `modo` (`externo`/`integrado`),
+`ativo`, `endpoint`, `endpoint_consulta` (com `{id}`), `credencial_env`, `segredo_webhook_env`, `formatos`, `largura`,
+`altura`, `parametros`, `limite_janela`, `janela_horas`, `timeout_segundos`, `max_tentativas`, `custo_centavos`, `pago`,
+`autorizar_pago`, `orcamento_diario_centavos`, `orcamento_mensal_centavos`, `suporta_callback`, `suporta_consulta`,
+`permitir_rede_local`.
+
+- **Credenciais**: só o NOME da variável de ambiente vai para o banco (ex.: `"credencial_env": "MEU_GERADOR_TOKEN"`);
+  defina o valor no `docker-compose.yml`. Diagnóstico e logs mostram apenas se está definida.
+- **Pagos**: nada roda sem `"pago": true` + `"autorizar_pago": true` explícito do administrador (fica registrado quem autorizou).
+- **Integração direta implementada e testada**: `http_generico`. Contrato:
+  - `POST endpoint` `{ prompt, prompt_negativo, largura, altura, formato, referencia, callback_url? }`
+    → `{ imagem_base64 | imagem_url }` (síncrono) ou `{ id }` (assíncrono);
+  - `GET endpoint_consulta` → `{ status: "pendente" | "concluido" | "falhou", imagem_base64?, imagem_url? }`;
+  - webhook `POST /api/v1/producao-fotos/fornecedores/{id}/webhook` com `X-Chef-Timestamp` (segundos, janela de 5 min)
+    e `X-Chef-Assinatura = hex(HMAC-SHA256(segredo, "timestamp.corpo"))`; repetição bloqueada.
+- **OpenAI, Google, ComfyUI e outros**: entram como agentes MCP externos (o agente gera e entrega) ou por um serviço
+  compatível com `http_generico` mantido por você. O Chef não usa endpoints privados, automação de contas nem nada que
+  contorne limites de fornecedores. Não declaramos compatibilidade direta com plataformas que não foram testadas.
+- Segurança do adaptador: https obrigatório (http só com `permitir_rede_local`), rede interna bloqueada na conexão
+  (DNS rebinding), resposta limitada, imagem por URL baixada pelo serviço protegido do recebimento, validação binária.
+- Resultado incerto (queda, timeout, HTTP 5xx depois do envio) vira `generation_unknown`; o Chef nunca reenvia o
+  mesmo pedido por conta própria (seria uma segunda geração).
+
+## 7. Modo manual
+
+Painel → Produção de fotos → **Anexar foto manualmente** (ou `POST /producao-fotos/v2/manual`): código da receita, arquivo
+e avaliação. Mesmas validações; não substitui capa existente; não conta no limite de geração.
+
+## 8. Implantação Docker
+
+Nada novo para instalar: o worker inicia junto com o servidor (`node scripts/docker-start.js`). Volumes `data/` e
+`uploads/` precisam persistir (fila, originais e operações ficam neles).
 
 ```bash
-npm i --no-save @modelcontextprotocol/sdk@1
-node scripts/e2e-producao-fotos.mjs
+# 1) Backup ANTES de atualizar
+docker compose stop chef
+cp -a data data.bak-$(date +%Y%m%d%H%M) && cp -a uploads uploads.bak-$(date +%Y%m%d%H%M)
+# 2) Atualizar
+docker compose pull && docker compose up -d
+# 3) Conferir
+docker compose logs --tail=50 chef   # "Motor fotográfico" e migração 2026_12_photo_engine_v2
 ```
 
-## Compatibilidade testada
+Ao iniciar, se houver migração pendente num banco com dados, o Chef grava antes uma cópia consistente em `data/backups/antes-<migração>-<data>.db` (`VACUUM INTO`; desligável com `MIGRATION_BACKUP=off`). Se o backup falhar, a migração não roda. A migração `2026_12_photo_engine_v2` cria `photo_operations`, `photo_providers`, `photo_engine_settings` e
+`photo_worker_state`, acrescenta colunas vazias e **não** cria autorizações: só registra na auditoria o estado real de
+cada trabalho pendente (ex.: "nenhum arquivo confirmado no servidor"). Desfazer: `node scripts/migrate.js down 2026_12_photo_engine_v2`
+(remove só as tabelas novas; receitas, fotos e histórico não são tocados).
 
-Esta tabela lista só o que foi testado com evidência automatizada:
+Variáveis opcionais: `PHOTO_WORKER=off` (desliga o worker neste processo — use só se rodar outro processo dedicado),
+as variáveis de credencial dos fornecedores e `BASE_URL` (necessária para `callback_url` em webhooks).
 
-| Plataforma | Situação |
-|---|---|
-| SDK oficial MCP (TypeScript, `@modelcontextprotocol/sdk` 1.x) | ✅ Testado no E2E: descoberta, fragmentos e entrega. |
-| Cliente JSON-RPC genérico (Node.js e Python) | ✅ Testado (E2E e testes automatizados). |
-| REST (chamadas do modelo n8n) | ✅ Chamadas testadas no E2E. **O workflow não foi testado dentro do n8n.** |
-| ChatGPT (fileParams) | ✅ Mesmo caminho das versões anteriores, coberto pelos testes. Validar no ChatGPT real depois do deploy. |
-| ComfyUI, OpenAI Images, Google Imagen, HTTP próprio | ⚠️ Testados só contra servidores falsos locais com o formato documentado. Nenhuma API real ou paga foi chamada. |
-| Claude, Gemini e outros agentes | Não testados. Devem funcionar como qualquer cliente MCP genérico, mas isso não está comprovado. |
+## 9. Diagnóstico
+
+`diagnosticar_producao_universal` (ou Painel) mostra: gateway, fornecedores (limites, falhas, credencial definida),
+fila por grupo e operações por estado, recebimento e transferências interrompidas, armazenamento, qualidade, worker
+(heartbeat, leases vencidos, último erro), publicação (sharp, marca-d'água, banco), recuperação e limites, com a próxima ação.
+
+| Sintoma | Causa provável | Ação |
+|---|---|---|
+| `concorrencia_esgotada` | trabalhos ativos = limite de concorrência | aguardar (expiram sozinhos) ou aumentar `concorrencia` |
+| `limite_janela` | 5 autorizações em 6 h | aguardar `proxima_autorizacao_disponivel` |
+| trabalho em `awaiting_review` | ninguém avaliou | `registrar_avaliacao_imagem` |
+| `generation_unknown` | conversa caiu / fornecedor não respondeu | entregar a MESMA imagem se ela existir; senão, nada |
+| operação `retry_wait` | falha técnica na publicação | o worker tenta de novo com backoff |
+| leases vencidos | processo caiu | `reconciliar_trabalhos_fotograficos` (o worker também retoma) |
+
+## 10. Recuperação
+
+- Reinício durante transferência: fragmentos ficam no disco; `consultar_transferencia_imagem` lista os pendentes.
+- Reinício durante processamento: o lease vence, a operação volta para a fila e o worker refaz a partir do original guardado.
+- Reinício durante publicação: se a capa já foi gravada, só reconcilia; se o arquivo final foi preparado, conclui a
+  partir dele; senão, refaz. Nunca publica duas vezes (índice único de operação viva por tentativa + capa só se vazia).
+- Receita alterada, excluída ou que ganhou capa durante o trabalho: nada é publicado; a capa existente é preservada.
+
+## 11. Reconectar clientes MCP
+
+O endereço continua `https://SEU-SITE/mcp`. Depois de atualizar, peça ao cliente para listar as ferramentas de novo
+(no ChatGPT: atualizar o conector; no Claude: reconectar o conector ou reiniciar o Claude Code; em agentes próprios:
+`tools/list`). As ferramentas novas aparecem para contas de administrador.
+
+## 12. Exemplos
+
+- `examples/produzir-fotografia.mjs` — cliente MCP genérico de referência (Node.js, sem dependências): fluxo completo,
+  envia uma imagem local **inteira por chamadas MCP** (fragmentos).
+- `examples/produzir_fotografia.py` — o mesmo em Python (só biblioteca padrão).
+- `examples/n8n-chef-producao-fotografica.json` — fluxo n8n (tarefa → autorização → gerar → entregar → consultar).

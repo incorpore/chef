@@ -1,61 +1,28 @@
 # Changelog
 
-## 2.0 — Produção Fotográfica universal (2026-12)
+## 2026-12 — Universal Image Production Engine 2.0
 
 ### Novo
-- **Motor universal de produção de imagens** (`src/photoengine.js`). É uma camada sobre o controlador, independente de fornecedor, com estados universais (`queued` … `published`, `generation_unknown`, `manual_review`).
-- **Ferramentas MCP**:
-  - `descobrir_capacidades_fotograficas`, `obter_proxima_tarefa_fotografica`, `autorizar_geracao_fotografica`, `entregar_fotografia`;
-  - `registrar_avaliacao_imagem`, `solicitar_publicacao_imagem`, `consultar_trabalho_fotografico`, `listar_trabalhos_pendentes`;
-  - `reconciliar_trabalhos_fotograficos`, `diagnosticar_producao_universal`.
-  - As mesmas operações estão em REST, em `/api/v1/producao-fotos/*`, e no OpenAPI.
-- **Tarefas com prompt explícito** (`prompt_geracao`, `prompt_negativo`, `prompt_completo`). Isso corrige a causa das recusas "sem prompt explícito" (caso BVTT55).
-- **Reserva separada da autorização.** A reserva não depende da sessão MCP. A autorização é atômica e idempotente.
-- **Fila persistente e worker** (`src/photoworker.js`):
-  - usa lease, heartbeat, idempotência e espera crescente entre tentativas;
-  - publica com o cliente desconectado;
-  - retoma depois de um reinício;
-  - faz manutenção periódica (recuperação, integridade dos originais e limpeza).
-- **Registro de fornecedores** (`src/photoproviders.js`):
-  - fornecedores: MCP externo, manual, ComfyUI, HTTP próprio (resposta direta, polling ou webhook HMAC com anti-replay), API compatível com OpenAI Images e Google Imagen;
-  - os integrados vêm desligados;
-  - os pagos exigem autorização de custo, custo máximo e orçamento;
-  - os segredos ficam em um arquivo 0600 ou em variáveis de ambiente.
-- **Limites configuráveis:**
-  - global por janela (padrão: 5 a cada 6 h), por fornecedor e por conta;
-  - concorrência e intervalo mínimo;
-  - orçamento diário e mensal;
-  - máximo de tentativas e espera por avaliação.
-- **Avaliação vinculada ao SHA-256 do arquivo.** Outro avaliador autorizado pode avaliar depois.
-- **Painel → Produção de fotos:**
-  - componentes, worker e custos;
-  - imagens aguardando avaliação, com formulário de notas;
-  - anexo manual de foto (não conta no limite);
-  - operações (reenviar e cancelar);
-  - fornecedores (configuração com segredos somente escrita);
-  - limites e orçamento;
-  - botão "Reconciliar".
-- **Clientes de referência** sem dependências: `examples/chef-producao-cliente.mjs` (Node) e `examples/chef_producao_cliente.py` (Python). Modelo n8n: `examples/n8n-chef-producao.json`.
-- **Testes:**
-  - `test/photoengine.test.js`, com 24 testes de resistência;
-  - `scripts/e2e-producao-fotos.mjs`, com o servidor real, o SDK oficial MCP, `kill -9` e reinício.
+- **Reserva separada da autorização**: `obter_proxima_tarefa_fotografica` reserva (não consome limite; expira em 15 min sem custo) e `autorizar_geracao_fotografica` autoriza atomicamente uma geração (nunca duas para a mesma tentativa).
+- **Entrega em uma chamada** (`entregar_fotografia`): recebe a imagem por qualquer modalidade, persiste os bytes, registra a avaliação vinculada ao SHA-256 e enfileira a publicação; responde na hora com `operacao_id`.
+- **Worker persistente no servidor** (`photo_operations`): lease, heartbeat, idempotência, backoff e retomada após reinício; publica com o cliente MCP desconectado. Nunca inventa avaliação.
+- **Avaliação vinculada ao hash** (`registrar_avaliacao_imagem`), inclusive por avaliador independente.
+- **Estados universais** e ferramentas `consultar_trabalho_fotografico`, `listar_trabalhos_pendentes`, `reconciliar_trabalhos_fotograficos`, `diagnosticar_producao_universal`, `descobrir_capacidades_fotograficas`, `solicitar_publicacao_imagem`, `gerar_com_fornecedor`.
+- **Registro de fornecedores** (`photo_providers`) com limites, orçamento, timeout, tentativas, credencial por variável de ambiente; **modo integrado** `http_generico` com consulta (polling) ou **webhook autenticado** (HMAC + carimbo de tempo + anti-repetição); fornecedores pagos só com autorização explícita.
+- **Limites configuráveis** (`photo_engine_settings`): global, por fornecedor, por conta, concorrência, intervalo mínimo, orçamento diário/mensal, tentativas e prazos. Padrão preservado: 5 autorizações em qualquer janela móvel de 6 h.
+- **Modo manual** no painel (anexar foto a uma receita, mesmas validações, não conta como geração).
+- Painel → Produção de fotos: seção do motor universal (pendências por grupo, operações do worker, fornecedores, limites, anexo manual, reconciliação).
+- `receber_imagem_universal` aceita `trabalho_id`/`tentativa_id`/`credencial` para vincular o arquivo ao trabalho.
+- Documentação `docs/PRODUCAO-FOTOGRAFICA.md`; OpenAPI; exemplos `examples/produzir-fotografia.mjs` (cliente MCP de referência, envio integral por fragmentos), `examples/produzir_fotografia.py`, `examples/n8n-chef-producao-fotografica.json`.
 
-### Mudanças
-- **Sem trava global.** Uma geração desconhecida não bloqueia as outras receitas. A concorrência considera só as tentativas que estão de fato gerando.
-- **Imagem já guardada não expira com a reserva de 45 min.** Ela fica aguardando avaliação e, depois do prazo, vai para revisão manual com o arquivo intacto.
-- **Geração desconhecida ou interrompida sem arquivo** vira `expired` depois de 24 h. O diagnóstico não recomenda recuperar imagens que nunca existiram.
-- **Consultas repetidas** recebem `consultar_novamente_em_s`, com espera crescente, e `aviso_sem_progresso`.
-- `registrar_resultado_geracao` aceita `nao_iniciada`, que não conta como falha técnica.
+### Corrigido
+- Um trabalho parado (resultado desconhecido, arquivo perdido, reserva abandonada) não bloqueia mais o catálogo: concorrência configurável (padrão 3) e expiração automática.
+- Tentativas cujo arquivo nunca chegou ao servidor dentro do prazo de recuperação (24 h) passam a `arquivo_irrecuperavel` e deixam de ser oferecidas como recuperáveis.
+- Produção não depende mais de `openai/fileParams` nem de uma conversa contínua com o ChatGPT (o fluxo anterior continua funcionando).
 
-### Migração `2026_12_photo_engine`
-- Faz um backup automático do banco antes de aplicar (`data/backups/antes-2026_12_photo_engine-*.sqlite`, modo 0600).
-- Cria as tabelas `photo_limits`, `photo_providers`, `photo_operations`, `photo_worker` e `photo_webhook_nonces`, e adiciona colunas novas.
-- Preserva todos os dados.
-- Trabalhos com falha que nunca tiveram arquivo:
-  - voltam para a fila sem nenhuma autorização artificial;
-  - suas tentativas desconhecidas antigas viram `expired`.
+### Migração
+- Backup automático do banco (`data/backups/antes-<migração>-<data>.db`) antes de aplicar migrações pendentes num banco existente; sem backup, a migração não roda.
+- `2026_12_photo_engine_v2`: novas tabelas e colunas vazias; nenhuma autorização artificial; o estado real de cada trabalho pendente é registrado na auditoria. Reversível com `node scripts/migrate.js down 2026_12_photo_engine_v2`.
 
-### Limitações conhecidas
-- O servidor não inicia nem continua uma execução de outro sistema (ChatGPT, Claude…). O agente precisa entregar a imagem.
-- A extensão oficial de arquivos do MCP (SEP-2356) ainda é experimental e não foi implementada.
-- ComfyUI, OpenAI Images, Google Imagen e o modelo n8n foram testados só contra servidores falsos locais ou pelas chamadas HTTP equivalentes. Nenhuma API real ou paga foi chamada.
+### Mudança de comportamento
+- O controlador aceita até `concorrencia` execuções ativas (padrão 3). Para o comportamento anterior (uma por vez), defina `concorrencia = 1` em Limites e prazos.

@@ -1,283 +1,249 @@
 'use strict';
 /**
- * Registro universal de fornecedores de imagem (Image Provider Registry) + adaptadores.
+ * Registro de fornecedores — modo integrado (o Chef pede a geração a um fornecedor configurado).
  *
- * Modalidades:
- *  - externo  : um agente MCP (ChatGPT, Claude, Gemini, n8n, agente próprio) gera a imagem e a ENTREGA ao Chef.
- *  - integrado: o próprio Chef pede a imagem a um serviço configurado (worker interno; polling ou webhook autenticado).
- *  - manual   : o administrador anexa uma fotografia pelo painel.
+ * Adaptador implementado e testado: http_generico — qualquer API compatível com o contrato abaixo (serviço próprio,
+ * gerador local, ponte para ComfyUI/OpenAI/Google mantida pelo administrador etc.):
  *
- * Interface comum dos adaptadores (modo integrado):
- *   generate({ prompt, negative, provider, secret, timeoutMs, callbackUrl }) → { image: {buffer} } | { externalId, pollAfterS }
- *   poll({ externalId, provider, secret, timeoutMs })                          → { image: {buffer} } | { pending: true } | { failed: 'motivo' }
- *   webhook(body)                                                              → { externalId, image?: {buffer}|{url} , failed? }
+ *   POST {endpoint}  JSON { prompt, prompt_negativo, largura, altura, formato, referencia, callback_url? }
+ *     → 200 { imagem_base64 | imagem_url }            (síncrono)  ou
+ *     → 200/202 { id }                                 (assíncrono: o Chef consulta ou espera o webhook)
+ *   GET  {endpoint_consulta com {id}}
+ *     → { status: "pendente" | "concluido" | "falhou", imagem_base64? , imagem_url?, erro? }
+ *   Webhook: POST /api/v1/producao-fotos/fornecedores/{id}/webhook
+ *     cabeçalhos X-Chef-Timestamp (segundos) e X-Chef-Assinatura = hex(HMAC-SHA256(segredo, `${timestamp}.${corpo}`))
+ *     corpo { id | referencia, status, imagem_base64?, imagem_url? }
  *
- * Segurança: segredos (chaves de API, segredo de webhook) ficam fora do banco, em data/photo-provider-secrets.json (modo 600)
- * ou em variáveis de ambiente (PHOTO_PROVIDER_<ID>_KEY / _WEBHOOK_SECRET); nunca são devolvidos nem registrados em log.
- * Nenhum fornecedor pago é ligado sem autorização explícita de custo do administrador + orçamento configurado.
- * Sem endpoints privados, automação de contas ou qualquer mecanismo para contornar limites de fornecedores.
+ * Segurança: credencial lida de variável de ambiente (nunca do banco nem dos logs); endpoints https; rede interna
+ * bloqueada na CONEXÃO (proteção contra DNS rebinding), salvo "permitir_rede_local" ligado pelo administrador para
+ * geradores locais; resposta limitada em tamanho; imagem por URL baixada pelo mesmo serviço protegido do recebimento.
+ * Resultado incerto (queda, timeout, 5xx depois do envio) vira "generation_unknown": a autorização continua contada.
  */
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
+const http = require('node:http');
+const https = require('node:https');
+const dnsCb = require('node:dns');
 const db = require('./db');
-const config = require('./config');
+const prod = require('./photoprod');
+const pcfg = require('./photoconfig');
 
-const KINDS = {
-  mcp_externo: { mode: 'externo', label: 'Agente MCP externo', integrated: false },
-  manual: { mode: 'manual', label: 'Anexo manual (painel)', integrated: false },
-  openai_compativel: { mode: 'integrado', label: 'API de imagens compatível com OpenAI (OpenAI, LocalAI, outros)', integrated: true },
-  google_imagen: { mode: 'integrado', label: 'Google Imagen (Gemini API)', integrated: true },
-  comfyui: { mode: 'integrado', label: 'ComfyUI (local)', integrated: true },
-  http_generico: { mode: 'integrado', label: 'Serviço HTTP personalizado', integrated: true },
-};
-const err = (status, code, message, extra = {}) => Object.assign(new Error(message), { status, code, extra: { codigo_erro: code, ...extra } });
-const parse = (s, dflt = {}) => { try { return JSON.parse(s || '') || dflt; } catch { return dflt; } };
+const I = prod._internals;
+const { err, sql, iso, audit, move, setAttempt, getJob, getAttempt } = I;
+const MAX_RESPONSE = 40 * 1024 * 1024;
 
-// ---------------------------------------------------------------- segredos (fora do banco)
-const secretsFile = () => path.join(config.dataDir, 'photo-provider-secrets.json');
-function readSecrets() { try { return JSON.parse(fs.readFileSync(secretsFile(), 'utf8')); } catch { return {}; } }
-function secretOf(id) {
-  const envKey = `PHOTO_PROVIDER_${String(id).toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-  const s = readSecrets()[id] || {};
-  return { api_key: process.env[`${envKey}_KEY`] || s.api_key || '', webhook_secret: process.env[`${envKey}_WEBHOOK_SECRET`] || s.webhook_secret || '' };
-}
-function writeSecret(id, patch) {
-  const all = readSecrets();
-  all[id] = { ...(all[id] || {}) };
-  for (const [k, v] of Object.entries(patch)) { if (v === null || v === '') delete all[id][k]; else if (typeof v === 'string') all[id][k] = v.slice(0, 500); }
-  const f = secretsFile();
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(`${f}.part`, JSON.stringify(all), { mode: 0o600 });
-  fs.renameSync(`${f}.part`, f);
-  try { fs.chmodSync(f, 0o600); } catch { /* sem chmod */ }
-}
-
-// ---------------------------------------------------------------- registro
-function row2(p) {
-  if (!p) return null;
-  const cfg = parse(p.config);
-  return {
-    id: p.id, name: p.name, kind: p.kind, mode: p.mode, enabled: !!p.enabled, paid: !!p.paid, costAuthorized: !!p.cost_authorized,
-    cost: p.paid ? Number(p.cost_cents) || 0 : 0, config: cfg, limits: parse(p.limits), builtin: !!p.builtin, updatedBy: p.updated_by, updatedAt: p.updated_at,
+function safeLookup(allowPrivate) {
+  return (hostname, options, cb) => {
+    dnsCb.lookup(hostname, { ...options, all: true }, (e, addrs) => {
+      if (e) return cb(e);
+      const list = Array.isArray(addrs) ? addrs : [{ address: addrs, family: options.family }];
+      if (!allowPrivate && list.some((a) => require('./importer').isPrivateIp(a.address))) return cb(Object.assign(new Error('Endereço interno bloqueado'), { code: 'EBLOCKED' }));
+      return options.all ? cb(null, list) : cb(null, list[0].address, list[0].family);
+    });
   };
 }
-function get(id) {
-  try { return row2(db.get().prepare('SELECT * FROM photo_providers WHERE id = ?').get(String(id || ''))); } catch { return null; }
-}
-function list() {
-  try { return db.get().prepare('SELECT * FROM photo_providers ORDER BY builtin DESC, id').all().map(row2); } catch { return []; }
-}
-/** Visão pública (sem segredos, sem endpoint privado completo). */
-function publicView(p, { admin = false } = {}) {
-  const s = secretOf(p.id);
-  const c = p.config;
-  return {
-    id: p.id, nome: p.name, tipo: p.kind, modalidade: p.mode, ativo: p.enabled, pago: p.paid, custo_autorizado: p.costAuthorized, custo_por_imagem_centavos: p.cost,
-    ...(admin ? {
-      endpoint: c.endpoint || '', endpoint_consulta: c.endpoint_consulta || '', modelo: c.modelo || '', formatos: c.formatos || ['image/png', 'image/jpeg', 'image/webp'], resolucao: c.resolucao || '1536x1024',
-      proporcao: c.proporcao || '', parametros: c.parametros || {}, timeout_s: c.timeout_s || 120, tentativas: c.tentativas ?? 1, custo_maximo_centavos: c.custo_maximo_centavos || 0,
-      callback: !!c.callback, consulta: !!c.consulta, intervalo_consulta_s: c.intervalo_consulta_s || 10, autenticacao: c.autenticacao || (p.kind === 'google_imagen' ? 'x-goog-api-key' : 'bearer'), cabecalho_chave: c.cabecalho_chave || '',
-      segredo_configurado: !!s.api_key, segredo_webhook_configurado: !!s.webhook_secret, limites: p.limits, atualizado_por: p.updatedBy, atualizado_em: p.updatedAt,
-    } : { integrado: KINDS[p.kind]?.integrated || false, limites: p.limits }),
-  };
-}
-
-/** Pode ser usado agora? (ligado, pago só com autorização de custo; integrado precisa de endpoint) */
-function assertUsable(p, mode = null) {
-  if (!p) throw err(404, 'fornecedor_inexistente', 'Fornecedor não encontrado');
-  if (!p.enabled) throw err(409, 'fornecedor_desativado', `O fornecedor ${p.name} está desativado (Painel → Produção de fotos → Fornecedores).`);
-  if (mode && p.mode !== mode && !(mode === 'externo' && p.mode === 'externo')) throw err(409, 'modalidade_incompativel', `O fornecedor ${p.name} é da modalidade "${p.mode}", não "${mode}".`);
-  if (p.paid && !p.costAuthorized) throw err(402, 'custo_nao_autorizado', `O fornecedor ${p.name} gera custo e o administrador não autorizou custos para ele.`);
-  if (p.paid && !(p.config.custo_maximo_centavos > 0)) throw err(402, 'custo_maximo_ausente', `Defina o custo máximo por imagem do fornecedor ${p.name}.`);
-  if (p.paid && p.cost > p.config.custo_maximo_centavos) throw err(402, 'custo_acima_do_maximo', `O custo por imagem de ${p.name} (${p.cost}) passa do máximo configurado (${p.config.custo_maximo_centavos}).`);
-  if (KINDS[p.kind]?.integrated && !p.config.endpoint) throw err(409, 'endpoint_ausente', `Configure o endpoint do fornecedor ${p.name}.`);
-  return p;
-}
-
-const ID_RE = /^[a-z][a-z0-9_]{1,39}$/;
-/** Cria/atualiza (admin). Segredos vão para o arquivo protegido; ligar um pago exige autorizar_custos + custo máximo. */
-function save(ctx, id, b = {}) {
-  id = String(id || '').toLowerCase();
-  if (!ID_RE.test(id)) throw err(400, 'id_invalido', 'id do fornecedor: letras minúsculas, números e _ (2–40)');
-  const d = db.get();
-  const cur = get(id);
-  const kind = cur?.kind || String(b.tipo || '');
-  if (!KINDS[kind]) throw err(400, 'tipo_invalido', `tipo deve ser um de: ${Object.keys(KINDS).join(', ')}`);
-  const cfg = { ...(cur?.config || {}) };
-  const S = (k, max = 500) => { if (b[k] !== undefined) cfg[k] = String(b[k] ?? '').trim().slice(0, max); };
-  for (const k of ['endpoint', 'endpoint_consulta', 'modelo', 'resolucao', 'proporcao', 'autenticacao', 'cabecalho_chave']) S(k);
-  for (const k of ['timeout_s', 'tentativas', 'custo_maximo_centavos', 'intervalo_consulta_s']) if (b[k] !== undefined) { const n = Number(b[k]); if (!Number.isFinite(n) || n < 0 || n > 100000) throw err(400, 'valor_invalido', `${k} inválido`); cfg[k] = Math.floor(n); }
-  for (const k of ['callback', 'consulta']) if (b[k] !== undefined) cfg[k] = b[k] === true || b[k] === 'true' || b[k] === 'on';
-  if (b.formatos !== undefined) cfg.formatos = (Array.isArray(b.formatos) ? b.formatos : String(b.formatos).split(',')).map((x) => String(x).trim()).filter((x) => /^image\/(png|jpeg|webp)$/.test(x));
-  if (b.parametros !== undefined) {
-    const p = typeof b.parametros === 'string' ? (b.parametros.trim() ? parse(b.parametros, null) : {}) : b.parametros;
-    if (!p || typeof p !== 'object' || Array.isArray(p) || JSON.stringify(p).length > 20000) throw err(400, 'parametros_invalidos', 'parametros deve ser um objeto JSON (até 20 KB)');
-    cfg.parametros = p;
-  }
-  if (cfg.endpoint) {
+/** Requisição ao fornecedor (JSON), com timeout, limite de tamanho e bloqueio de rede interna. */
+function call(prov, url, { method = 'GET', body = null } = {}) {
+  return new Promise((resolve, reject) => {
     let u;
-    try { u = new URL(cfg.endpoint); } catch { throw err(400, 'endpoint_invalido', 'endpoint deve ser uma URL'); }
-    if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password) throw err(400, 'endpoint_invalido', 'endpoint deve ser http(s) sem credenciais na URL (a chave vai no campo de segredo)');
-    if (u.protocol === 'http:' && (cur?.paid || b.pago)) throw err(400, 'endpoint_inseguro', 'Fornecedor pago exige https');
-  }
-  const limits = { ...(cur?.limits || {}) };
-  if (b.limite !== undefined) limits.limite = Math.max(0, Math.floor(Number(b.limite) || 0));
-  if (b.janela_horas !== undefined) limits.janela_horas = Math.max(1, Math.floor(Number(b.janela_horas) || 6));
-  const paid = cur ? cur.paid : !!b.pago;
-  const cost = b.custo_por_imagem_centavos !== undefined ? Math.max(0, Math.floor(Number(b.custo_por_imagem_centavos) || 0)) : (cur ? cur.cost : 0);
-  let enabled = b.ativo !== undefined ? (b.ativo === true || b.ativo === 'true' || b.ativo === 'on') : (cur ? cur.enabled : false);
-  let costAuth = cur ? cur.costAuthorized : false;
-  if (b.autorizar_custos !== undefined) costAuth = b.autorizar_custos === true || b.autorizar_custos === 'true' || b.autorizar_custos === 'on';
-  if (paid && enabled && (!costAuth || !(cfg.custo_maximo_centavos > 0))) throw err(402, 'custo_nao_autorizado', 'Para ligar um fornecedor pago, marque "autorizar custos" e defina o custo máximo por imagem. Nada foi ativado.');
-  if (b.chave_api !== undefined || b.segredo_webhook !== undefined) writeSecret(id, { ...(b.chave_api !== undefined ? { api_key: b.chave_api } : {}), ...(b.segredo_webhook !== undefined ? { webhook_secret: b.segredo_webhook } : {}) });
-  const actor = ctx?.user?.email || 'admin';
-  const name = String(b.nome ?? cur?.name ?? id).trim().slice(0, 80) || id;
-  d.prepare(`INSERT INTO photo_providers (id, name, kind, mode, enabled, paid, cost_authorized, cost_cents, config, limits, builtin, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, datetime('now'))
-    ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, cost_authorized = excluded.cost_authorized, cost_cents = excluded.cost_cents, config = excluded.config, limits = excluded.limits, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
-    .run(id, name, kind, KINDS[kind].mode, enabled ? 1 : 0, paid ? 1 : 0, costAuth ? 1 : 0, cost, JSON.stringify(cfg), JSON.stringify(limits), actor);
-  d.prepare("INSERT INTO photo_audit_logs (event, detail, actor) VALUES ('fornecedor.configurado', ?, ?)").run(`${id}: ${enabled ? 'ativo' : 'desativado'}${paid ? `, pago (custos ${costAuth ? 'autorizados' : 'não autorizados'})` : ''}`, actor);
-  return publicView(get(id), { admin: true });
+    try { u = new URL(url); } catch { return reject(Object.assign(new Error('endpoint inválido'), { code: 'endpoint_invalido', permanent: true })); }
+    if (u.protocol !== 'https:' && !(prov.allow_private_network && u.protocol === 'http:')) return reject(Object.assign(new Error('endpoint precisa ser https'), { code: 'endpoint_nao_https', permanent: true }));
+    const headers = { accept: 'application/json', 'user-agent': 'Chef-PhotoEngine/2' };
+    const secret = prov.credential_env ? process.env[prov.credential_env] : '';
+    if (prov.credential_env && !secret) return reject(Object.assign(new Error(`variável ${prov.credential_env} não definida no servidor`), { code: 'credencial_ausente', permanent: true }));
+    if (secret) headers.authorization = `Bearer ${secret}`;
+    const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    if (data) { headers['content-type'] = 'application/json'; headers['content-length'] = data.length; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(u, { method, headers, lookup: safeLookup(!!prov.allow_private_network), timeout: Math.max(1, prov.timeout_s) * 1000 }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (c) => { size += c.length; if (size > MAX_RESPONSE) { req.destroy(Object.assign(new Error('resposta grande demais'), { code: 'resposta_grande' })); } else chunks.push(c); });
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = raw ? JSON.parse(raw) : {}; } catch { json = null; }
+        resolve({ status: res.statusCode, json, sent: true });
+      });
+      res.on('error', (e) => reject(Object.assign(e, { sent: true })));
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('tempo esgotado'), { code: 'timeout' })));
+    req.on('error', (e) => reject(Object.assign(e, { code: e.code === 'EBLOCKED' ? 'endereco_bloqueado' : e.code || 'falha_rede', sent: req.reusedSocket || !!req.socket?.bytesWritten, permanent: e.code === 'EBLOCKED' })));
+    if (data) req.write(data);
+    req.end();
+  });
 }
 
-// ---------------------------------------------------------------- HTTP com limites (só para o endpoint configurado pelo administrador)
-const MAX_BYTES = 25 * 1024 * 1024;
-async function call(url, { method = 'GET', headers = {}, body = null, timeoutMs = 120e3, binary = false } = {}) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(url, { method, headers, body, signal: ctl.signal, redirect: 'error' });
-  } catch (e) {
-    clearTimeout(t);
-    // Sem resposta: conexão recusada / DNS = o pedido NÃO chegou (seguro dizer que não gerou); tempo esgotado = desconhecido
-    const refused = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH/.test(String(e.cause?.code || e.code || e.message));
-    throw err(424, ctl.signal.aborted ? 'fornecedor_timeout' : refused ? 'fornecedor_indisponivel' : 'fornecedor_falhou', ctl.signal.aborted ? 'O fornecedor não respondeu no tempo limite (resultado desconhecido)' : `Falha de rede ao chamar o fornecedor (${String(e.cause?.code || e.code || 'erro').slice(0, 30)})`, { enviado: !refused });
-  }
-  try {
-    const len = Number(res.headers.get('content-length') || 0);
-    if (len > MAX_BYTES) throw err(413, 'resposta_grande', 'Resposta do fornecedor grande demais');
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > MAX_BYTES) throw err(413, 'resposta_grande', 'Resposta do fornecedor grande demais');
-    if (!res.ok) throw err(424, res.status === 429 ? 'fornecedor_limite' : res.status >= 500 ? 'fornecedor_erro_servidor' : 'fornecedor_recusou', `O fornecedor respondeu HTTP ${res.status}`, { http_fornecedor: res.status, enviado: true });
-    if (binary) return buf;
-    try { return JSON.parse(buf.toString('utf8')); } catch { throw err(424, 'resposta_invalida', 'Resposta do fornecedor não é JSON válido', { enviado: true }); }
-  } finally { clearTimeout(t); }
-}
-function authHeaders(p, secret) {
-  if (!secret.api_key) return {};
-  const how = p.config.autenticacao || (p.kind === 'google_imagen' ? 'x-goog-api-key' : 'bearer');
-  if (how === 'nenhuma') return {};
-  if (how === 'x-goog-api-key') return { 'x-goog-api-key': secret.api_key };
-  if (how === 'cabecalho' && /^[A-Za-z0-9-]{2,40}$/.test(p.config.cabecalho_chave || '')) return { [p.config.cabecalho_chave]: secret.api_key };
-  return { authorization: `Bearer ${secret.api_key}` };
-}
-const sameOrigin = (a, b) => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
-const b64img = (s) => ({ buffer: Buffer.from(String(s).replace(/^data:[^,]+,/, ''), 'base64') });
-const fill = (tpl, vars) => JSON.parse(JSON.stringify(tpl), (k, v) => (typeof v === 'string' ? v.replace(/\{\{(\w+)\}\}/g, (m, n) => (n in vars ? String(vars[n]) : m)) : v));
+const systemUser = () => db.get().prepare("SELECT id, email, role FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get();
 
-// ---------------------------------------------------------------- adaptadores
-const ADAPTERS = {
-  /** POST {endpoint} {model, prompt, size, n:1} → data[0].b64_json | data[0].url */
-  openai_compativel: {
-    async generate({ prompt, provider: p, secret, timeoutMs }) {
-      const body = { model: p.config.modelo || undefined, prompt, n: 1, size: p.config.resolucao || '1536x1024', ...(p.config.parametros || {}) };
-      const r = await call(p.config.endpoint, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders(p, secret) }, body: JSON.stringify(body), timeoutMs });
-      const it = r?.data?.[0];
-      if (it?.b64_json) return { image: b64img(it.b64_json) };
-      if (it?.url) return { image: { url: it.url } };
-      throw err(424, 'resposta_invalida', 'O fornecedor não devolveu imagem (data[0].b64_json/url)', { enviado: true });
-    },
-  },
-  /** POST {endpoint} (…:predict) {instances:[{prompt}], parameters:{sampleCount:1, aspectRatio}} → predictions[0].bytesBase64Encoded */
-  google_imagen: {
-    async generate({ prompt, provider: p, secret, timeoutMs }) {
-      const body = { instances: [{ prompt }], parameters: { sampleCount: 1, aspectRatio: p.config.proporcao || '16:9', ...(p.config.parametros || {}) } };
-      const r = await call(p.config.endpoint, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders(p, secret) }, body: JSON.stringify(body), timeoutMs });
-      const it = r?.predictions?.[0];
-      if (it?.bytesBase64Encoded) return { image: b64img(it.bytesBase64Encoded) };
-      throw err(424, 'resposta_invalida', 'O fornecedor não devolveu imagem (predictions[0].bytesBase64Encoded)', { enviado: true });
-    },
-  },
-  /** ComfyUI: POST /prompt {prompt: workflow} → prompt_id; GET /history/{id} → outputs[*].images[0]; GET /view?… */
-  comfyui: {
-    async generate({ prompt, negative, provider: p, secret, timeoutMs }) {
-      const wf = p.config.parametros?.workflow;
-      if (!wf || typeof wf !== 'object') throw err(409, 'workflow_ausente', 'Configure parametros.workflow (JSON do ComfyUI em formato API, com {{prompt}}, {{negativo}} e {{semente}})', { enviado: false });
-      const graph = fill(wf, { prompt, negativo: negative, semente: crypto.randomInt(1, 2 ** 31 - 1) });
-      const base = p.config.endpoint.replace(/\/+$/, '');
-      const r = await call(`${base}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders(p, secret) }, body: JSON.stringify({ prompt: graph, client_id: 'chef' }), timeoutMs: Math.min(timeoutMs, 30e3) });
-      if (!r?.prompt_id) throw err(424, 'resposta_invalida', 'ComfyUI não devolveu prompt_id', { enviado: true });
-      return { externalId: String(r.prompt_id).slice(0, 100), pollAfterS: p.config.intervalo_consulta_s || 5 };
-    },
-    async poll({ externalId, provider: p, secret, timeoutMs }) {
-      const base = p.config.endpoint.replace(/\/+$/, '');
-      const h = await call(`${base}/history/${encodeURIComponent(externalId)}`, { headers: authHeaders(p, secret), timeoutMs: Math.min(timeoutMs, 30e3) });
-      const item = h?.[externalId];
-      if (!item) return { pending: true };
-      if (item.status?.status_str === 'error') return { failed: 'ComfyUI informou erro na execução' };
-      const img = Object.values(item.outputs || {}).flatMap((o) => o.images || [])[0];
-      if (!img) return item.status?.completed ? { failed: 'execução concluída sem imagem' } : { pending: true };
-      const q = new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || '', type: img.type || 'output' });
-      return { image: { buffer: await call(`${base}/view?${q}`, { headers: authHeaders(p, secret), timeoutMs: Math.min(timeoutMs, 60e3), binary: true }) } };
-    },
-  },
-  /**
-   * HTTP personalizado. POST {endpoint} {prompt, prompt_negativo, largura, altura, parametros, callback_url?}
-   * Resposta: {imagem_base64 | url} (imediato) ou {id} (assíncrono: consulta em endpoint_consulta com {id}, ou webhook).
-   */
-  http_generico: {
-    async generate({ prompt, negative, provider: p, secret, timeoutMs, callbackUrl }) {
-      const [w, h] = String(p.config.resolucao || '1536x1024').split('x').map(Number);
-      const body = { prompt, prompt_negativo: negative, largura: w || 1536, altura: h || 1024, parametros: p.config.parametros || {}, ...(p.config.callback && callbackUrl ? { callback_url: callbackUrl } : {}) };
-      const r = await call(p.config.endpoint, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders(p, secret) }, body: JSON.stringify(body), timeoutMs });
-      return ADAPTERS.http_generico.parse(r, p);
-    },
-    async poll({ externalId, provider: p, secret, timeoutMs }) {
-      const url = String(p.config.endpoint_consulta || '').replace('{id}', encodeURIComponent(externalId));
-      if (!url || !sameOrigin(url, p.config.endpoint)) return { failed: 'endpoint_consulta ausente ou em outro domínio' };
-      return ADAPTERS.http_generico.parse(await call(url, { headers: authHeaders(p, secret), timeoutMs: Math.min(timeoutMs, 30e3) }), p, true);
-    },
-    parse(r, p, polling = false) {
-      if (r?.imagem_base64) return { image: b64img(r.imagem_base64) };
-      if (r?.url) return { image: { url: String(r.url) } };
-      if (r?.estado === 'falhou' || r?.erro) return { failed: String(r.erro || 'o serviço informou falha').slice(0, 200) };
-      if (polling) return { pending: true };
-      if (r?.id) return { externalId: String(r.id).slice(0, 100), pollAfterS: p.config.intervalo_consulta_s || 10 };
-      throw err(424, 'resposta_invalida', 'Resposta sem imagem_base64, url ou id', { enviado: true });
-    },
-    webhook(b) {
-      if (!b || !b.id) throw err(400, 'webhook_invalido', 'Corpo sem id');
-      const r = ADAPTERS.http_generico.parse(b, { config: {} }, true);
-      return { externalId: String(b.id).slice(0, 100), ...r };
-    },
-  },
-};
-
-/** Baixa a imagem devolvida por URL: mesmo domínio do endpoint configurado, ou URL pública com proteção SSRF completa. */
-async function materialize(image, p, secret, timeoutMs) {
-  if (image.buffer) return image.buffer;
-  if (sameOrigin(image.url, p.config.endpoint)) return call(image.url, { headers: authHeaders(p, secret), timeoutMs: Math.min(timeoutMs, 60e3), binary: true });
-  return (await require('./imgxfer')._fetchUrl(image.url)).buffer;
-}
-
-/** Verificação de webhook: HMAC-SHA256(segredo, `${timestamp}.${corpo}`), janela de 5 min e nonce de uso único (anti-replay). */
-function verifyWebhook(providerId, { timestamp, nonce, signature, raw }) {
-  const p = get(providerId);
-  if (!p || !p.enabled || !p.config.callback) throw err(404, 'webhook_desconhecido', 'Webhook não configurado');
-  const secret = secretOf(p.id).webhook_secret;
-  if (!secret) throw err(404, 'webhook_desconhecido', 'Webhook não configurado');
-  const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 300) throw err(401, 'webhook_expirado', 'Timestamp ausente ou fora da janela de 5 minutos');
-  if (!/^[A-Za-z0-9_-]{16,100}$/.test(String(nonce || ''))) throw err(401, 'webhook_nonce', 'Nonce ausente ou inválido');
-  const expect = crypto.createHmac('sha256', secret).update(`${ts}.`).update(raw || Buffer.alloc(0)).digest();
-  const got = Buffer.from(String(signature || '').replace(/^sha256=/, ''), 'hex');
-  if (got.length !== expect.length || !crypto.timingSafeEqual(got, expect)) throw err(401, 'webhook_assinatura', 'Assinatura inválida');
+/** Persiste a imagem vinda do fornecedor e a vincula à tentativa (fica aguardando avaliação; nada é inventado). */
+async function ingest(prov, op, payload, actor) {
+  const xfer = require('./imgxfer');
+  const user = systemUser();
+  if (!user) throw Object.assign(new Error('nenhum administrador para guardar o arquivo'), { code: 'sem_administrador', permanent: true });
+  let buffer;
+  let host = '';
+  if (payload.imagem_base64) buffer = xfer.decodeBase64(payload.imagem_base64).buffer;
+  else if (payload.imagem_url) ({ buffer, host } = await xfer.fetchUrl(String(payload.imagem_url)));
+  else throw Object.assign(new Error('resposta sem imagem'), { code: 'resposta_sem_imagem' });
+  const file = await xfer.validateImage(buffer);
+  const { row } = xfer.store(user, file, { source: 'fornecedor', host, name: `${prov.id}-${op.attempt_id}`, origin: { autenticacao: 'fornecedor', fornecedor: prov.id }, key: null });
+  const engine = require('./photoengine');
   const d = db.get();
-  d.prepare("DELETE FROM photo_webhook_nonces WHERE created_at < datetime('now', '-1 day')").run();
-  const n = d.prepare('INSERT OR IGNORE INTO photo_webhook_nonces (provider_id, nonce) VALUES (?, ?)').run(p.id, nonce).changes;
-  if (!n) throw err(409, 'webhook_repetido', 'Este webhook já foi recebido (replay recusado)');
-  return p;
+  const at = getAttempt(d, op.attempt_id);
+  const job = getJob(d, op.job_id);
+  const info = await engine.attachFile({ user, label: actor }, { arquivo_id: row.id }, { job, at, actor });
+  return info;
 }
 
-module.exports = { KINDS, ADAPTERS, get, list, save, publicView, assertUsable, secretOf, materialize, verifyWebhook, call };
+function markUnknown(d, op, actor, why) {
+  db.tx(() => {
+    const at = getAttempt(d, op.attempt_id);
+    const job = getJob(d, op.job_id);
+    if (at && ['authorized', 'generating'].includes(at.state)) setAttempt(d, at.id, { state: 'unknown', error_code: 'resultado_desconhecido', rejection_reason: String(why).slice(0, 200) });
+    if (job && ['generation_authorized', 'generating'].includes(job.state)) move(d, job, job.attempts >= I.maxAttempts() ? 'failed' : 'retry_wait', { actor, attempt: op.attempt_id, detail: `resultado desconhecido no fornecedor: ${why}`, set: { next_attempt_at: sql(I.backoffMs(job.attempts)), last_error: 'resultado_desconhecido' } });
+  }, { immediate: true });
+}
+function markFailed(d, op, actor, code, why) {
+  db.tx(() => {
+    const at = getAttempt(d, op.attempt_id);
+    const job = getJob(d, op.job_id);
+    if (at && ['authorized', 'generating'].includes(at.state)) setAttempt(d, at.id, { state: 'failed', error_code: code, rejection_reason: String(why).slice(0, 200) });
+    if (job && ['generation_authorized', 'generating'].includes(job.state)) move(d, job, job.attempts >= I.maxAttempts() ? 'failed' : 'retry_wait', { actor, attempt: op.attempt_id, detail: `${code}: ${why}`, set: { next_attempt_at: sql(I.backoffMs(job.attempts)), last_error: code } });
+    I.techFailure(d, code, actor);
+  }, { immediate: true });
+}
+
+/** Execução de uma operação "gerar" pelo worker (envio, consulta, recebimento). */
+async function runGenerate(d, op, { finishOp, actor }) {
+  const prov = d.prepare('SELECT * FROM photo_providers WHERE id = ?').get(op.provider_id);
+  const at = getAttempt(d, op.attempt_id);
+  const job = getJob(d, op.job_id);
+  if (!prov || !at || !job) return finishOp(d, op, 'failed', { code: 'dados_ausentes', message: 'fornecedor, tentativa ou trabalho não existe' });
+  if (!['authorized', 'generating'].includes(at.state)) return finishOp(d, op, at.state === 'generated' ? 'done' : 'cancelled', { code: at.state === 'generated' ? '' : `tentativa_${at.state}`, message: `tentativa em ${at.state}`, result: { estado: at.state } });
+  const conf = pcfg.get();
+  const retry = (ms) => finishOp(d, op, 'waiting_provider', { retryMs: ms });
+  const handle = async (payload) => {
+    if (payload && (payload.imagem_base64 || payload.imagem_url)) {
+      try {
+        const info = await ingest(prov, op, payload, actor);
+        return finishOp(d, op, 'done', { result: { estado: 'awaiting_review', arquivo: info } });
+      } catch (e) {
+        // A geração aconteceu, mas a imagem não pôde ser recebida/validada: não é publicada e não devolve saldo
+        markFailed(d, op, actor, e.code || 'imagem_invalida', e.message);
+        return finishOp(d, op, 'failed', { code: e.code || 'imagem_invalida', message: e.message });
+      }
+    }
+    return null;
+  };
+  try {
+    if (!op.external_id) {
+      if (at.state === 'generating') { // já tinha enviado antes de uma queda: não reenvia (seria uma segunda geração)
+        markUnknown(d, op, actor, 'o servidor caiu depois de enviar o pedido e o fornecedor não devolveu identificador');
+        return finishOp(d, op, 'failed', { code: 'generation_unknown', message: 'resultado desconhecido (nenhuma nova geração foi pedida)' });
+      }
+      db.tx(() => {
+        setAttempt(d, at.id, { state: 'generating' });
+        const j = getJob(d, job.id);
+        if (j.state === 'generation_authorized') move(d, j, 'generating', { actor, attempt: at.id, detail: `pedido enviado ao fornecedor ${prov.id}` });
+        d.prepare('UPDATE photo_jobs SET reserved_until = ? WHERE id = ?').run(sql(conf.autorizacao_minutos * 60e3), job.id);
+      }, { immediate: true });
+      const rec = require('./recipes').getById(job.recipe_id);
+      const { prompt, prompt_negativo } = require('./photoengine').buildPrompt(rec || { title: job.recipe_title, ingredients: [], steps: [] });
+      const params = JSON.parse(prov.params || '{}');
+      const base = (process.env.BASE_URL || '').replace(/\/$/, '');
+      let res;
+      try {
+        res = await call(prov, prov.endpoint, { method: 'POST', body: { ...params, prompt, prompt_negativo, largura: prov.width, altura: prov.height, formato: 'png', referencia: at.id, ...(prov.supports_callback && base ? { callback_url: `${base}/api/v1/producao-fotos/fornecedores/${prov.id}/webhook` } : {}) } });
+      } catch (e) {
+        if (e.permanent || e.sent === false) { markFailed(d, op, actor, e.code || 'falha_rede', e.message); return finishOp(d, op, 'failed', { code: e.code || 'falha_rede', message: e.message }); }
+        markUnknown(d, op, actor, `${e.code || 'falha_rede'}: ${e.message}`);
+        return finishOp(d, op, 'failed', { code: 'generation_unknown', message: `${e.code}: ${e.message}` });
+      }
+      if (res.status >= 500) { markUnknown(d, op, actor, `HTTP ${res.status}`); return finishOp(d, op, 'failed', { code: 'generation_unknown', message: `HTTP ${res.status} depois do envio` }); }
+      if (res.status >= 400 || !res.json) { markFailed(d, op, actor, `http_${res.status}`, `fornecedor recusou (HTTP ${res.status})`); return finishOp(d, op, 'failed', { code: `http_${res.status}`, message: 'fornecedor recusou o pedido' }); }
+      const done = await handle(res.json);
+      if (done !== null) return done;
+      if (!res.json.id) { markUnknown(d, op, actor, 'resposta sem imagem e sem id'); return finishOp(d, op, 'failed', { code: 'generation_unknown', message: 'resposta sem imagem e sem identificador' }); }
+      db.tx(() => I.setAttempt(d, at.id, { file_id: `ext:${String(res.json.id).slice(0, 120)}` }));
+      d.prepare('UPDATE photo_operations SET external_id = ? WHERE id = ?').run(String(res.json.id).slice(0, 200), op.id);
+      return retry(3000);
+    }
+    // Já enviado: consulta (polling) ou espera o webhook, com limite de consultas sem progresso e backoff
+    const polls = op.polls + 1;
+    d.prepare('UPDATE photo_operations SET polls = ? WHERE id = ?').run(polls, op.id);
+    if (polls > conf.consultas_sem_progresso) { markUnknown(d, op, actor, `${polls - 1} consultas sem resultado`); return finishOp(d, op, 'failed', { code: 'generation_unknown', message: 'sem resultado do fornecedor dentro do limite de consultas' }); }
+    const wait = Math.min(5 * 60e3, 3000 * 1.5 ** Math.min(polls, 12));
+    if (!prov.supports_polling || !prov.poll_endpoint) return retry(wait); // aguarda o webhook
+    let res;
+    try { res = await call(prov, prov.poll_endpoint.replace('{id}', encodeURIComponent(op.external_id))); } catch (e) { return e.permanent ? finishOp(d, op, 'failed', { code: e.code, message: e.message }) : retry(wait); }
+    if (res.status >= 500 || !res.json) return retry(wait); // HTTP 500 / falha temporária na CONSULTA não muda o resultado
+    const st = String(res.json.status || '').toLowerCase();
+    if (['falhou', 'failed', 'erro', 'error'].includes(st)) { markFailed(d, op, actor, 'falha_fornecedor', String(res.json.erro || res.json.error || 'falhou').slice(0, 150)); return finishOp(d, op, 'failed', { code: 'falha_fornecedor', message: 'o fornecedor informou falha' }); }
+    const done = await handle(res.json);
+    if (done !== null) return done;
+    return retry(wait);
+  } catch (e) {
+    throw e;
+  }
+}
+
+/** Modo integrado: reserva + autorização + operação "gerar" para o worker. */
+function startIntegrated(ctx, a = {}) {
+  const engine = require('./photoengine');
+  const key = I.needKey(a.idempotency_key);
+  const d = db.get();
+  const prov = d.prepare('SELECT * FROM photo_providers WHERE id = ?').get(String(a.fornecedor || ''));
+  if (!prov) throw err(404, 'fornecedor_inexistente', 'Fornecedor não cadastrado');
+  if (prov.mode !== 'integrado' || !engine.INTEGRATED_KINDS.includes(prov.kind)) throw err(409, 'fornecedor_sem_integracao', `O fornecedor ${prov.id} não tem integração direta; use o modo externo`);
+  const same = d.prepare("SELECT * FROM photo_operations WHERE kind = 'gerar' AND idempotency_key = ?").get(key);
+  if (same) return { status: 'ok', idempotente: true, operacao_id: same.id, trabalho_id: same.job_id, tentativa_id: same.attempt_id };
+  const t = engine.nextTask(ctx, { idempotency_key: `${key}:tarefa`, fornecedor: prov.id });
+  engine.authorize(ctx, { trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, credencial: t.credencial, fornecedor: prov.id, idempotency_key: `${key}:auth` });
+  const id = I.newId('op');
+  db.tx(() => {
+    d.prepare("INSERT INTO photo_operations (id, kind, job_id, attempt_id, provider_id, state, idempotency_key, max_runs, requested_by, next_run_at, created_at, updated_at) VALUES (?, 'gerar', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)")
+      .run(id, t.trabalho_id, t.tentativa_id, prov.id, key, 1 + pcfg.get().consultas_sem_progresso, String(I.actorOf(ctx)).slice(0, 120), sql(), sql(), sql());
+    audit(d, { job: t.trabalho_id, attempt: t.tentativa_id, event: 'geracao.enfileirada', detail: `operação ${id} no fornecedor ${prov.id}`, actor: I.actorOf(ctx) });
+  }, { immediate: true });
+  engine.kick();
+  return { status: 'ok', operacao_id: id, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, codigo_receita: t.codigo_receita, fornecedor: prov.id, credencial: t.credencial, observacao: 'O worker envia o pedido, acompanha o resultado e guarda a imagem; depois ela aguarda avaliação (registrar_avaliacao_imagem).' };
+}
+
+/** Webhook autenticado do fornecedor (HMAC + carimbo de tempo + proteção contra repetição). */
+async function webhook(providerId, raw, { timestamp, signature }) {
+  const d = db.get();
+  const prov = d.prepare('SELECT * FROM photo_providers WHERE id = ?').get(String(providerId || ''));
+  if (!prov || !prov.enabled || prov.mode !== 'integrado') throw err(404, 'fornecedor_inexistente', 'Fornecedor não encontrado');
+  const secret = prov.webhook_secret_env ? process.env[prov.webhook_secret_env] : '';
+  if (!secret) throw err(403, 'webhook_desativado', 'Webhook sem segredo configurado no servidor');
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 300) throw err(401, 'carimbo_invalido', 'X-Chef-Timestamp ausente ou fora da janela de 5 minutos');
+  const expect = crypto.createHmac('sha256', secret).update(`${ts}.`).update(raw).digest();
+  const got = Buffer.from(String(signature || ''), 'hex');
+  if (got.length !== expect.length || !crypto.timingSafeEqual(got, expect)) throw err(401, 'assinatura_invalida', 'Assinatura do webhook inválida');
+  const replayKey = `webhook|${prov.id}|${String(signature).toLowerCase()}`;
+  if (I.idemGet(d, 'webhook', replayKey)) throw err(409, 'repeticao', 'Webhook já processado (proteção contra repetição)');
+  db.tx(() => I.idemSet(d, 'webhook', replayKey, { recebido_em: new Date().toISOString() }));
+  let body;
+  try { body = JSON.parse(raw.toString('utf8')); } catch { throw err(400, 'json_invalido', 'Corpo JSON inválido'); }
+  const ref = String(body.id || body.referencia || '');
+  const op = d.prepare(`SELECT * FROM photo_operations WHERE kind = 'gerar' AND provider_id = ? AND (external_id = ? OR attempt_id = ?) ORDER BY created_at DESC LIMIT 1`).get(prov.id, ref, ref);
+  if (!op) throw err(404, 'operacao_inexistente', 'Nenhuma geração corresponde a esta referência');
+  if (!['queued', 'running', 'waiting_provider', 'retry_wait'].includes(op.state)) return { status: 'ok', ignorado: true, estado_operacao: op.state };
+  const actor = `webhook ${prov.id}`;
+  const st = String(body.status || '').toLowerCase();
+  const close = (state, cols = {}) => db.tx(() => { d.prepare('UPDATE photo_operations SET state = ?, lease_owner = \'\', lease_until = NULL, finished_at = ?, updated_at = ?, error_code = ?, error_message = ?, result = ? WHERE id = ?').run(state, sql(), sql(), cols.code || '', String(cols.message || '').slice(0, 300), cols.result ? JSON.stringify(cols.result) : '', op.id); audit(d, { job: op.job_id, attempt: op.attempt_id, event: `webhook.${state}`, detail: op.id, actor }); }, { immediate: true });
+  if (['falhou', 'failed', 'erro', 'error'].includes(st)) { markFailed(d, op, actor, 'falha_fornecedor', String(body.erro || body.error || 'falhou').slice(0, 150)); close('failed', { code: 'falha_fornecedor', message: 'o fornecedor informou falha' }); return { status: 'ok', estado: 'failed' }; }
+  if (!body.imagem_base64 && !body.imagem_url) return { status: 'ok', estado: 'aguardando', observacao: 'sem imagem ainda' };
+  try {
+    const info = await ingest(prov, op, body, actor); // bytes persistidos imediatamente
+    close('done', { result: { estado: 'awaiting_review', arquivo: info } });
+    return { status: 'ok', estado: 'awaiting_review', sha256: info.sha256 };
+  } catch (e) {
+    markFailed(d, op, actor, e.code || 'imagem_invalida', e.message);
+    close('failed', { code: e.code || 'imagem_invalida', message: e.message });
+    throw err(422, e.code || 'imagem_invalida', e.message);
+  }
+}
+
+module.exports = { runGenerate, startIntegrated, webhook, call };

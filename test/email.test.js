@@ -67,7 +67,7 @@ test.before(async () => {
   await author.req('POST', '/api/v1/auth/login', { body: { email: 'autor@exemplo.com', password: PASS } });
   recipe = (await author.req('POST', '/api/v1/recipes', { body: { title: 'Bolo de laranja', description: 'Fofinho', ingredients: '2 laranjas', steps: 'Bata e asse por 40 minutos.', status: 'published' } })).data;
 });
-test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('sem SMTP: o site funciona e as funções de e-mail ficam desligadas com mensagem clara', async () => {
   assert.equal(mail.isConfigured(), false);

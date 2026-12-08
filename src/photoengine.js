@@ -2,560 +2,849 @@
 /**
  * CHEF — Universal Image Production Engine 2.0
  *
- * Camada universal sobre o controlador fotográfico (src/photoprod.js), que continua sendo a ÚNICA máquina de estados
- * persistente (transições validadas e auditadas, limites atômicos, idempotência, publicação transacional).
+ * Camada universal sobre o controlador fotográfico (src/photoprod.js), que continua sendo a fonte de verdade:
+ * mesma fila (photo_jobs), mesmas tentativas/autorizações (photo_generation_attempts), mesma janela de limite,
+ * mesmas avaliações (photo_quality_reviews), mesma publicação transacional (publishCore) e mesma marca-d'água.
  *
- *   Universal MCP Gateway ............ src/mcp-photoengine.js (+ ferramentas atuais preservadas)
- *   Image Provider Registry .......... src/photoproviders.js
- *   Persistent Job Queue / Worker .... src/photoworker.js (tabela photo_operations: leases, heartbeat, idempotência)
- *   Universal Image Ingestion ........ src/imgxfer.js (url, base64, fragmentos, upload HTTP, arquivo_id, openai/fileParams)
- *   Temporary Asset Storage .......... data/img-inbox (temporário) + data/photo-originals (original da tentativa, durável)
- *   Image Quality Validation ......... validação binária/decodificação (imgxfer) + avaliação vinculada ao SHA-256 (aqui)
- *   Transactional Publishing Engine .. photoprod.publishCore (marca-d'água, WebP, capa só se vazia, confirmação)
- *   Recovery and Reconciliation ...... photoprod.recover + reconcile() aqui + worker
- *   Monitoring and Audit ............. photo_audit_logs, mcp_call_log, diagnose() aqui
- *
- * Princípio: depois que os BYTES chegam ao servidor (persistidos e com hash), nada mais depende do agente continuar conectado.
+ * O que esta camada acrescenta:
+ *  - reserva SEPARADA da autorização de geração (obter_proxima_tarefa_fotografica → autorizar_geracao_fotografica);
+ *  - concorrência configurável (nenhum trabalho parado ou de resultado desconhecido bloqueia o catálogo);
+ *  - recebimento desacoplado: o arquivo é persistido e vinculado à tentativa assim que chega (qualquer modalidade);
+ *  - avaliação vinculada ao SHA-256 exato do arquivo recebido (pode ser feita por outro agente autorizado);
+ *  - fila persistente de operações (photo_operations) executada por um WORKER no servidor, com lease, heartbeat,
+ *    idempotência e retomada após reinício — o cliente MCP pode desconectar depois de entregar;
+ *  - registro de fornecedores (modo externo pelo MCP e modo integrado por HTTP, com polling ou webhook autenticado);
+ *  - limites por fornecedor, por conta, intervalo mínimo e orçamento;
+ *  - estados universais explícitos, consulta, listagem, reconciliação e diagnóstico por componente.
  */
-const fs = require('node:fs');
 const crypto = require('node:crypto');
-const P = require('./photoprod');
-const I = P._internal;
 const db = require('./db');
+const prod = require('./photoprod');
+const pcfg = require('./photoconfig');
 
-const VERSION = '2.0';
-/** Estados universais (visão explícita sobre os estados persistidos do trabalho + tentativa + fila interna). */
+const I = prod._internals;
+const { err, sql, iso, sha, newId, str, idemGet, idemSet, audit, move, setAttempt, getJob, getAttempt, recipeRow } = I;
+const VERSION = 'chef-photo/2';
+const cfg = () => pcfg.get();
+const now = () => prod._test.now();
+
+/** Estados universais (contrato público). O banco guarda os estados internos; o mapa abaixo é a tradução oficial. */
 const STATES = ['queued', 'reserved', 'authorized', 'generating', 'awaiting_upload', 'generation_unknown', 'receiving', 'received', 'awaiting_review', 'approved', 'rejected', 'processing', 'publishing', 'published', 'retry_wait', 'failed', 'expired', 'cancelled', 'manual_review'];
-const STATE_TEXT = {
-  queued: 'na fila', reserved: 'reservado (sem autorização de geração)', authorized: 'geração autorizada', generating: 'gerando', awaiting_upload: 'aguardando o envio do arquivo',
-  generation_unknown: 'geração de resultado desconhecido (pode ser retomada com a imagem, se existir)', receiving: 'recebendo arquivo', received: 'arquivo recebido e guardado',
-  awaiting_review: 'aguardando avaliação', approved: 'aprovada (aguardando pedido de publicação)', rejected: 'reprovada', processing: 'na fila interna de processamento',
-  publishing: 'publicando', published: 'publicada', retry_wait: 'aguardando nova tentativa', failed: 'falhou', expired: 'expirada', cancelled: 'cancelada', manual_review: 'revisão manual',
-};
-const PROGRESS = { queued: 0, reserved: 10, authorized: 20, generating: 30, awaiting_upload: 35, generation_unknown: 35, receiving: 45, received: 55, awaiting_review: 60, approved: 70, processing: 80, publishing: 90, published: 100 };
+const PROGRESS = { queued: 0, reserved: 10, authorized: 20, generating: 30, awaiting_upload: 35, generation_unknown: 35, receiving: 40, received: 50, awaiting_review: 55, approved: 70, processing: 80, publishing: 90, published: 100, rejected: 100, failed: 100, cancelled: 100, expired: 5, retry_wait: 5, manual_review: 60 };
+const LIVE_OPS = ['queued', 'running', 'retry_wait', 'waiting_provider'];
+const KINDS = ['mcp_externo', 'http_generico', 'openai', 'google', 'comfyui', 'local', 'personalizado'];
+const INTEGRATED_KINDS = ['http_generico']; // integração direta implementada e testada; os demais entram pelo modo externo (agente MCP)
+const NEGATIVE = 'texto, letras, números, logotipo, marca-d\'água, moldura, colagem, montagem, tela dividida, vários quadros, vários pratos, pessoas, mãos, rostos, ilustração, desenho, pintura, 3D, cartoon, objetos fundidos, talheres deformados, textura plástica, ingredientes que não estão na receita';
 
+const credOf = (a) => str(a.credencial ?? a.token_autorizacao, 'credencial', { max: 200 });
 const lastAttempt = (d, jobId) => d.prepare('SELECT * FROM photo_generation_attempts WHERE job_id = ? ORDER BY authorized_at DESC, rowid DESC LIMIT 1').get(jobId);
-const activeOp = (d, jobId) => d.prepare("SELECT * FROM photo_operations WHERE job_id = ? AND state IN ('queued', 'running', 'retry_wait') ORDER BY created_at DESC LIMIT 1").get(jobId);
-const openTransfer = (d, at) => (at ? d.prepare("SELECT id FROM image_transfers WHERE attempt_id = ? AND state = 'aberta' LIMIT 1").get(at.id) : null);
+const liveOp = (d, jobId, kind = null) => d.prepare(`SELECT * FROM photo_operations WHERE job_id = ? AND state IN (${LIVE_OPS.map(() => '?').join(',')})${kind ? ' AND kind = ?' : ''} ORDER BY created_at DESC LIMIT 1`).get(jobId, ...LIVE_OPS, ...(kind ? [kind] : []));
+const lastOp = (d, jobId) => d.prepare('SELECT * FROM photo_operations WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(jobId);
+const getOp = (d, id) => d.prepare('SELECT * FROM photo_operations WHERE id = ?').get(String(id || ''));
+const setOp = (d, id, cols) => {
+  const all = { ...cols, updated_at: sql() };
+  const keys = Object.keys(all);
+  d.prepare(`UPDATE photo_operations SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => all[k]), id);
+};
+const provider = (d, id) => d.prepare('SELECT * FROM photo_providers WHERE id = ?').get(String(id || ''));
+const ingredientsOf = (rec) => (rec?.ingredients || []).map((i) => i.raw || [i.quantity, i.unit, i.name].filter(Boolean).join(' '));
+const stepsOf = (rec) => (rec?.steps || []).map((s, i) => `${i + 1}. ${s.text || s}`);
 
-/** Estado universal de um trabalho. */
-function universal(d, job, at = lastAttempt(d, job.id), op = activeOp(d, job.id)) {
-  const held = at && I.hasOriginal(at);
-  if (job.state === 'completed') return 'published';
-  if (job.state === 'uploading') return 'publishing';
-  if (op && op.kind === 'publicar') return op.state === 'running' ? 'publishing' : 'processing';
-  if (op && ['gerar', 'consultar'].includes(op.kind)) return 'generating';
+// ------------------------------------------------------------------ estado universal
+function universalState(d, job, at = undefined, op = undefined) {
+  if (!job) return 'queued';
+  if (at === undefined) at = lastAttempt(d, job.id);
+  if (op === undefined) op = liveOp(d, job.id);
+  if (op?.kind === 'publicar') {
+    if (job.state === 'uploading') return 'publishing';
+    if (op.state === 'retry_wait') return 'retry_wait';
+    return 'processing';
+  }
+  if (op?.kind === 'gerar' && ['generation_authorized', 'generating'].includes(job.state)) return 'generating';
+  const fileOk = !!(at && at.file_sha256 && I.hasOriginal(at));
   switch (job.state) {
     case 'pending': return 'queued';
-    case 'reserved': return 'reserved';
-    case 'generation_authorized': return openTransfer(d, at) ? 'receiving' : 'authorized';
-    case 'generating': return openTransfer(d, at) ? 'receiving' : 'generating';
-    case 'generated': return held ? 'awaiting_review' : openTransfer(d, at) ? 'receiving' : 'awaiting_upload';
+    case 'reserved': return job.reserved_until && job.reserved_until < sql() ? 'expired' : 'reserved';
+    case 'generation_authorized':
+    case 'generating': {
+      const xfer = d.prepare("SELECT 1 FROM image_transfers WHERE job_id = ? AND state = 'aberta'").get(job.id);
+      if (xfer) return 'receiving';
+      return job.state === 'generating' ? 'generating' : 'authorized';
+    }
+    case 'generated': return fileOk ? 'awaiting_review' : 'awaiting_upload';
     case 'validating': return 'awaiting_review';
     case 'approved': return 'approved';
+    case 'uploading': return 'publishing';
     case 'rejected': return 'rejected';
-    case 'retry_wait': {
-      if (at && ['unknown', 'interrupted'].includes(at.state) && I.recoverable(d, job, at).ok) return held ? 'received' : 'generation_unknown';
-      // Resultado desconhecido (agente ou fornecedor), ainda dentro do período de retomada: a imagem pode existir
-      if (at?.state === 'unknown' && Date.parse(I.iso(at.authorized_at)) + I.RECOVERY_GRACE_H * 3600e3 > I._test.now()) return 'generation_unknown';
-      if (at?.state === 'rejected') return 'rejected';
+    case 'completed': return 'published';
+    case 'retry_wait':
+      if (at && at.state === 'unknown') return 'generation_unknown';
+      if (at && at.state === 'rejected' && job.last_error.startsWith('reprovada')) return 'rejected';
+      if (job.last_error === 'reserva_expirada_sem_autorizacao') return 'expired';
       return 'retry_wait';
-    }
+    case 'manual_review':
+    case 'blocked': return 'manual_review';
     case 'failed': return 'failed';
-    case 'skipped': return job.last_error === 'reserva_expirada' ? 'expired' : 'cancelled';
-    case 'manual_review': case 'blocked': return 'manual_review';
+    case 'skipped': return 'cancelled';
     default: return job.state;
   }
 }
 
-// ---------------------------------------------------------------- utilidades
-const err = I.err;
-const credOf = (a) => ({ ...a, token_autorizacao: a.token_autorizacao ?? a.credencial });
-const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
-function findJob(d, a) {
-  const jid = I.str(a.trabalho_id, 'trabalho_id', { required: false, max: 60 });
-  const aid = I.str(a.tentativa_id, 'tentativa_id', { required: false, max: 60 });
-  const code = I.str(a.codigo_receita, 'codigo_receita', { required: false, max: 16 }).toUpperCase().replace(/^#/, '');
-  const opId = I.str(a.operacao_id, 'operacao_id', { required: false, max: 60 });
-  if (jid) return I.getJob(d, jid);
-  if (aid) { const at = I.getAttempt(d, aid); return at ? I.getJob(d, at.job_id) : d.prepare('SELECT * FROM photo_jobs WHERE pending_attempt_id = ?').get(aid); }
-  if (opId) { const op = d.prepare('SELECT job_id FROM photo_operations WHERE id = ?').get(opId); return op ? I.getJob(d, op.job_id) : null; }
-  if (code) return d.prepare('SELECT * FROM photo_jobs WHERE recipe_code = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1').get(code);
-  throw err(400, 'parametro_obrigatorio', 'Informe trabalho_id, tentativa_id, operacao_id ou codigo_receita');
-}
-function systemUser() {
-  return db.get().prepare("SELECT id, email, role FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get() || null;
+/** Próxima ação recomendada para o estado universal (texto curto e acionável). */
+function nextStep(state, { fileOk = false, op = null } = {}) {
+  return ({
+    queued: 'obter_proxima_tarefa_fotografica',
+    reserved: 'autorizar_geracao_fotografica (antes do prazo da reserva)',
+    expired: 'Nada a fazer: a reserva expirou sem autorização; a receita voltou para a fila.',
+    authorized: 'Gere UMA imagem e entregue com entregar_fotografia (ou receber_imagem_universal + registrar_avaliacao_imagem + solicitar_publicacao_imagem).',
+    generating: 'Aguarde a geração (modo integrado) ou entregue o arquivo com entregar_fotografia.',
+    receiving: 'Conclua a transferência (consultar_transferencia_imagem → fragmentos pendentes → finalizar_transferencia_imagem) e depois entregar_fotografia com o arquivo_id.',
+    awaiting_upload: 'A geração foi registrada, mas o arquivo não está no servidor: envie a MESMA imagem com entregar_fotografia (não gere outra).',
+    generation_unknown: 'Se a imagem existe, entregue a MESMA imagem com entregar_fotografia (sem nova geração). Se não existe, nada a fazer: a receita volta para a fila após o intervalo.',
+    received: 'registrar_avaliacao_imagem (com o sha256 do arquivo recebido)',
+    awaiting_review: 'registrar_avaliacao_imagem (com o sha256 do arquivo recebido). Sem avaliação, o worker não publica.',
+    approved: fileOk ? 'solicitar_publicacao_imagem' : 'Reenvie a imagem aprovada com entregar_fotografia.',
+    processing: 'Nada: o worker do servidor está processando. Consulte com consultar_trabalho_fotografico.',
+    publishing: 'Nada: publicação em andamento no servidor.',
+    published: 'Nada: publicada.',
+    rejected: 'Nada nesta tentativa: imagem reprovada não é publicada. A receita volta para a fila.',
+    retry_wait: op?.kind === 'publicar' ? 'Nada: o worker tentará de novo automaticamente.' : 'Aguarde: a receita volta para a fila após o intervalo.',
+    failed: 'Revisão do administrador (reabrir no painel).',
+    cancelled: 'Nada: trabalho encerrado.',
+    manual_review: 'Revisão do administrador no painel.',
+  })[state] || 'consultar_trabalho_fotografico';
 }
 
-// ---------------------------------------------------------------- capacidades
+// ------------------------------------------------------------------ prompt independente do fornecedor
+function buildPrompt(rec) {
+  const ings = ingredientsOf(rec).slice(0, 14);
+  const prompt = [
+    `Fotografia gastronômica realista (aparência de foto de câmera), horizontal 3:2, 1536 × 1024 pixels, de UM único prato: "${rec.title}".`,
+    rec.description ? `Descrição: ${String(rec.description).slice(0, 300)}` : '',
+    ...I.instructions(rec),
+    ings.length ? `Ingredientes da receita (mostre apenas o que for compatível com o prato pronto): ${ings.join('; ')}.` : '',
+    'Sem textos, letras, logotipos, marcas-d\'água, molduras, colagens, montagens, pessoas ou mãos.',
+  ].filter(Boolean).join('\n');
+  return { prompt, prompt_negativo: NEGATIVE };
+}
+const descricaoFotografica = (rec) => `Prato pronto de "${rec.title}", servido de forma caseira e apetitosa, como resulta do modo de preparo; foco no prato, luz natural lateral, fundo neutro, sem elementos estranhos à receita.`;
+
+// ------------------------------------------------------------------ capacidades
 function capabilities(baseUrl = '') {
-  const x = require('./imgxfer').capabilities(baseUrl);
-  const L = P.limits();
+  const c = cfg();
+  const xfer = require('./imgxfer').capabilities(baseUrl);
   return {
     status: 'ok',
-    motor: `Chef Universal Image Production Engine ${VERSION}`,
-    versoes: { motor: VERSION, protocolo_transferencia: x.protocolo, mcp: '2025-06-18 (JSON Schema padrão; extensões opcionais)' },
-    modos_producao: [
-      { modo: 'externo', como: 'O agente reserva (obter_proxima_tarefa_fotografica), autoriza (autorizar_geracao_fotografica), gera UMA imagem com o prompt recebido e entrega (entregar_fotografia). Depois da entrega o servidor assume: a publicação acontece mesmo que o agente desconecte.' },
-      { modo: 'integrado', como: 'O Chef pede a imagem a um fornecedor configurado (ComfyUI, API compatível com OpenAI, Google Imagen, HTTP próprio). Desligado até o administrador configurar; pagos exigem autorização de custo e orçamento.' },
-      { modo: 'manual', como: 'O administrador anexa uma fotografia pelo painel (não conta como geração).' },
+    versao: VERSION,
+    protocolo_transferencia: xfer.protocolo,
+    modalidades_transferencia: [
+      ...xfer.modalidades,
+      { tipo: 'extensoes_mcp', como: 'Extensões de transferência de arquivo do protocolo MCP só quando negociadas entre cliente e servidor. Nunca obrigatórias: todas as modalidades acima funcionam com chamadas MCP comuns.', disponivel: false },
     ],
-    fluxo_recomendado: [
-      '1. obter_proxima_tarefa_fotografica (idempotency_key) → tarefa reservada (não consome limite) com prompt_geracao',
-      '2. autorizar_geracao_fotografica (trabalho_id, tentativa_id, credencial) → conta 1 autorização (repetir não conta de novo)',
-      '3. gere UMA imagem com prompt_geracao',
-      '4. entregar_fotografia (credencial + imagem por qualquer modalidade + avaliação) → devolve operacao_id na hora',
-      '5. consultar_trabalho_fotografico (operacao_id) quando quiser saber o resultado (opcional)',
-    ],
-    modalidades_transferencia: x.modalidades,
-    extensoes_mcp: { arquivos_oficiais: 'não implementada: a extensão oficial de arquivos do MCP ainda é experimental e não é negociada pelos clientes; nada depende dela', openai_file_params: 'opcional (parâmetro "arquivo")' },
-    formatos_aceitos: x.formatos_aceitos,
-    limites: {
-      tamanho_maximo_bytes: x.tamanho_maximo_bytes, fragmento_maximo_bytes: x.tamanho_maximo_fragmento_bytes, pixels_maximos: x.pixels_maximos,
-      autorizacoes: `${L.limite_global} a cada ${L.janela_horas} h (janela móvel; toda autorização conta, nenhuma devolve saldo)`,
-      concorrencia: L.concorrencia, limite_por_conta: L.limite_por_conta || null, intervalo_minimo_min: L.intervalo_minimo_min || null, max_tentativas_por_receita: L.max_tentativas,
-      espera_avaliacao_horas: L.espera_avaliacao_h, retomada_sem_nova_geracao_horas: I.RECOVERY_GRACE_H,
+    formatos_aceitos: xfer.formatos_aceitos,
+    limites_arquivo: { tamanho_maximo_bytes: xfer.tamanho_maximo_bytes, fragmento_maximo_bytes: xfer.tamanho_maximo_fragmento_bytes, pixels_maximos: xfer.pixels_maximos },
+    padrao_publicacao: xfer.padrao_publicacao,
+    qualidade: { nota_minima: prod.MIN_SCORE, criterios: prod.SCORE_MAX, rejeicoes_obrigatorias: Object.keys(prod.HARD_FAILS), vinculo: 'A avaliação vale para o SHA-256 exato do arquivo recebido.' },
+    limites_producao: { limite_global: c.limite_global, janela_horas: c.janela_horas, concorrencia: c.concorrencia, intervalo_minimo_segundos: c.intervalo_minimo_segundos, max_tentativas: c.max_tentativas, limite_por_conta: c.limite_por_conta, reserva_minutos: c.reserva_minutos, autorizacao_minutos: c.autorizacao_minutos, recuperacao_horas: c.recuperacao_horas },
+    estados: STATES,
+    modos: {
+      externo_mcp: 'O agente reserva (obter_proxima_tarefa_fotografica), recebe autorização (autorizar_geracao_fotografica), gera com o próprio gerador e entrega (entregar_fotografia). Depois da entrega, o servidor assume.',
+      integrado: `O Chef chama um fornecedor configurado (tipos com integração direta: ${INTEGRATED_KINDS.join(', ')}) e acompanha por polling ou webhook autenticado. Só o administrador ativa; fornecedores pagos exigem autorização explícita.`,
+      manual: 'O administrador anexa uma fotografia pelo painel a um trabalho ou receita; passa pelas mesmas validações e avaliação.',
     },
-    qualidade: { notas: I.SCORE_MAX, nota_minima: I.MIN_SCORE, rejeicoes_obrigatorias: I.HARD_FAILS, vinculo: 'a avaliação vale só para o arquivo com o SHA-256 informado' },
-    publicacao: { formato: 'WebP 1536 × 1024 (sem deformar; recorte inteligente)', marca_dagua: 'oficial do Chef, aplicada uma vez sobre o original', metadados: 'removidos na publicação', capa_existente: 'nunca é substituída' },
-    estados: Object.fromEntries(STATES.map((s) => [s, STATE_TEXT[s]])),
-    fornecedores: require('./photoproviders').list().filter((p) => p.enabled).map((p) => require('./photoproviders').publicView(p)),
+    capacidades_opcionais: { webhook_fornecedor: true, polling_fornecedor: true, avaliador_independente: true, servico_de_visao_automatico: false },
+    ferramentas: {
+      fluxo_recomendado: ['descobrir_capacidades_fotograficas', 'obter_proxima_tarefa_fotografica', 'autorizar_geracao_fotografica', '(gerar a imagem no seu gerador)', 'entregar_fotografia', 'consultar_trabalho_fotografico'],
+      fluxo_em_etapas: ['receber_imagem_universal (ou iniciar/enviar/finalizar_transferencia_imagem)', 'registrar_avaliacao_imagem', 'solicitar_publicacao_imagem'],
+      manutencao: ['listar_trabalhos_pendentes', 'reconciliar_trabalhos_fotograficos', 'diagnosticar_producao_universal'],
+      compatibilidade: ['solicitar_proxima_fotografia', 'concluir_fotografia', 'concluir_fotografia_universal (fluxo anterior do ChatGPT, preservado)'],
+    },
     exemplos: {
-      entregar_base64: { trabalho_id: 'pj_…', tentativa_id: 'pa_…', credencial: '…', fonte: { tipo: 'base64', mime_type: 'image/png', dados: 'iVBORw0…' }, avaliacao: { notas: { fidelidade: 30, realismo: 24, texturas: 15, aparencia_apetitosa: 10, iluminacao: 9, composicao: 5, ausencia_artefatos: 5 }, nota_total: 98, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Descreva o que se vê na imagem…' } },
-      entregar_fragmentos: 'iniciar_transferencia_imagem (com trabalho_id/tentativa_id) → enviar_fragmento_imagem… → finalizar_transferencia_imagem → entregar_fotografia com arquivo_id "img_…"',
+      entregar_por_base64: { trabalho_id: 'pj_…', tentativa_id: 'pa_…', credencial: '…', fonte: { tipo: 'base64', mime_type: 'image/png', dados: 'iVBORw0KGgo…' }, avaliacao: { notas: { fidelidade: 29, realismo: 24, texturas: 14, aparencia_apetitosa: 10, iluminacao: 10, composicao: 5, ausencia_artefatos: 5 }, nota_total: 97, fidelidade_confirmada: true, rejeicoes_obrigatorias: {}, justificativa: 'Prato correto, ingredientes compatíveis, luz natural, sem texto.' }, idempotency_key: 'entrega-pj-0001' },
+      entregar_por_fragmentos: 'iniciar_transferencia_imagem (com trabalho_id/tentativa_id) → enviar_fragmento_imagem … → finalizar_transferencia_imagem → entregar_fotografia { arquivo_id: "img_…" }',
     },
-    endpoint_mcp: x.endpoint_mcp,
+    autenticacao: 'Authorization: Bearer <chave de API do Chef ou token OAuth>. Produção fotográfica: administrador.',
+    endpoint_mcp: `${baseUrl}/mcp`,
     documentacao: `${baseUrl}/api/docs#mcp`,
+    limitacoes: [
+      'O servidor não consegue continuar uma conversa do ChatGPT nem buscar arquivos do ChatGPT só pelo file_id: a imagem precisa ser entregue por uma das modalidades.',
+      'A avaliação visual é um julgamento qualitativo registrado por um avaliador (agente ou pessoa); o Chef não inventa avaliações e não garante realismo de forma objetiva.',
+      `Integração direta testada: ${INTEGRATED_KINDS.join(', ')}. OpenAI, Google, ComfyUI e outros entram como agentes MCP externos ou por uma API compatível com o adaptador http_generico.`,
+    ],
   };
 }
 
-// ---------------------------------------------------------------- tarefa e autorização
-function nextTask(ctx, a = {}, baseUrl = '') {
-  const r = P.requestNext(ctx, a, { authorize: false, tool: 'tarefa' });
-  return {
-    status: 'ok', ...r, estado: 'reserved', prazo_validade: r.reserva_expira_em,
-    modalidades_envio: ['openai (parâmetro arquivo)', 'url', 'base64', 'fragmentos MCP', 'upload HTTP', 'arquivo_id'],
-    ferramenta_envio: 'entregar_fotografia', capacidades: `${baseUrl}/api/v1/producao-fotos/capacidades`,
-  };
+// ------------------------------------------------------------------ limites de autorização
+function limitCheck(d, { prov, actor }) {
+  const c = cfg();
+  const w = I.windowInfo(d);
+  if (w.usadas >= w.limite) throw err(429, 'limite_janela', `Limite de ${w.limite} autorizações em ${w.janela_horas} h atingido. Próxima em ${w.proxima_autorizacao_disponivel}.`, { proxima_autorizacao_disponivel: w.proxima_autorizacao_disponivel, usadas: w.usadas });
+  if (prov.window_limit > 0) {
+    const pw = I.windowInfo(d, { providerId: prov.id, limit: prov.window_limit, hours: prov.window_hours });
+    if (pw.usadas >= pw.limite) throw err(429, 'limite_fornecedor', `Limite do fornecedor ${prov.id} atingido (${pw.limite} em ${pw.janela_horas} h). Próxima em ${pw.proxima_autorizacao_disponivel}.`, { proxima_autorizacao_disponivel: pw.proxima_autorizacao_disponivel });
+  }
+  if (c.limite_por_conta > 0) {
+    const n = d.prepare("SELECT COUNT(*) n FROM photo_audit_logs WHERE event = 'autorizacao' AND actor = ? AND created_at > ?").get(String(actor).slice(0, 120), sql(-c.janela_horas * 3600e3)).n;
+    if (n >= c.limite_por_conta) throw err(429, 'limite_conta', `Limite de ${c.limite_por_conta} autorizações por conta em ${c.janela_horas} h atingido`);
+  }
+  if (c.intervalo_minimo_segundos > 0) {
+    const last = d.prepare('SELECT MAX(authorized_at) t FROM photo_generation_attempts').get().t;
+    if (last && Date.parse(iso(last)) + c.intervalo_minimo_segundos * 1000 > now()) throw err(429, 'intervalo_minimo', `Aguarde o intervalo mínimo entre autorizações (${c.intervalo_minimo_segundos} s)`, { proxima_autorizacao_disponivel: new Date(Date.parse(iso(last)) + c.intervalo_minimo_segundos * 1000).toISOString() });
+  }
+  const cost = prov.cost_cents || 0;
+  const day = sql().slice(0, 10);
+  const month = sql().slice(0, 7);
+  const spent = (since, pid = null) => d.prepare(`SELECT COALESCE(SUM(cost_cents), 0) n FROM photo_generation_attempts WHERE authorized_at >= ?${pid ? ' AND provider_id = ?' : ''}`).get(since, ...(pid ? [pid] : [])).n;
+  if (cost && c.orcamento_diario_centavos > 0 && spent(day) + cost > c.orcamento_diario_centavos) throw err(402, 'orcamento_diario', 'Orçamento diário de geração esgotado');
+  if (cost && c.orcamento_mensal_centavos > 0 && spent(`${month}-01`) + cost > c.orcamento_mensal_centavos) throw err(402, 'orcamento_mensal', 'Orçamento mensal de geração esgotado');
+  if (cost && prov.daily_budget_cents > 0 && spent(day, prov.id) + cost > prov.daily_budget_cents) throw err(402, 'orcamento_fornecedor', `Orçamento diário do fornecedor ${prov.id} esgotado`);
+  if (cost && prov.monthly_budget_cents > 0 && spent(`${month}-01`, prov.id) + cost > prov.monthly_budget_cents) throw err(402, 'orcamento_fornecedor', `Orçamento mensal do fornecedor ${prov.id} esgotado`);
+  return w;
 }
-const authorize = (ctx, a = {}) => P.authorizeReserved(ctx, credOf(a));
+function usableProvider(d, id, { integrated = false } = {}) {
+  const p = provider(d, id || 'mcp-externo');
+  if (!p) throw err(404, 'fornecedor_inexistente', `Fornecedor não cadastrado: ${id}`);
+  if (!p.enabled) throw err(423, 'fornecedor_desativado', `Fornecedor ${p.id} está desativado`);
+  if (p.paid && !p.paid_authorized_by) throw err(403, 'fornecedor_pago_nao_autorizado', `O fornecedor ${p.id} é pago e não foi autorizado explicitamente pelo administrador`);
+  if (integrated && (p.mode !== 'integrado' || !INTEGRATED_KINDS.includes(p.kind))) throw err(409, 'fornecedor_sem_integracao', `O fornecedor ${p.id} não tem integração direta (${p.kind}/${p.mode}); use o modo externo pelo MCP`);
+  return p;
+}
 
-// ---------------------------------------------------------------- recebimento vinculado a uma tentativa
-/**
- * Vincula bytes já validados a uma tentativa autorizada: guarda o original (durável, com SHA-256) e marca a tentativa como
- * gerada/recebida. Sem nova autorização. Reenviar o mesmo arquivo é idempotente; outro arquivo na mesma tentativa é recusado.
- */
-async function attach(ctx, a, { got = null, actor = I.actorOf(ctx), internal = false } = {}) {
-  const d = db.get();
+// ------------------------------------------------------------------ 1. reserva (sem autorização)
+function nextTask(ctx, a = {}) {
+  const key = I.needKey(a.idempotency_key);
+  const actor = I.actorOf(ctx);
   I.recover();
-  const pre = (() => {
-    const reservedOnly = !internal && !I.getAttempt(d, String(a.tentativa_id || '')) && d.prepare("SELECT 1 FROM photo_jobs WHERE id = ? AND state = 'reserved' AND pending_attempt_id = ?").get(String(a.trabalho_id || ''), String(a.tentativa_id || ''));
-    if (reservedOnly) throw err(409, 'nao_autorizada', 'Esta tarefa ainda não foi autorizada: chame autorizar_geracao_fotografica antes de gerar.');
-    const { job, at } = internal ? (() => { const x = I.getAttempt(d, a.tentativa_id); return { at: x, job: x && I.getJob(d, x.job_id) }; })() : I.checkToken(d, credOf(a));
-    if (!at || !job) throw err(404, 'tentativa_inexistente', 'Tentativa não encontrada');
-    if (at.state === 'published') return { done: true, job, at };
-    if (job.state === 'reserved') throw err(409, 'nao_autorizada', 'Esta tarefa ainda não foi autorizada: chame autorizar_geracao_fotografica antes de gerar.');
-    const okStates = ['authorized', 'generating', 'generated', 'approved', 'uploading'];
-    const rec = !okStates.includes(at.state) && I.recoverable(d, job, at);
-    if (!okStates.includes(at.state) && !rec.ok) throw err(409, at.state === 'rejected' ? 'imagem_rejeitada' : 'nao_retomavel', at.state === 'rejected' ? 'Esta tentativa foi reprovada; peça nova autorização para outra imagem.' : `Esta tentativa não aceita arquivo (${at.state}${rec?.motivo ? `: ${rec.motivo}` : ''}).`);
-    return { job, at };
-  })();
-  if (pre.done) return { status: 'ok', idempotente: true, estado_universal: 'published', trabalho_id: pre.job.id, tentativa_id: pre.at.id };
-  let file = got?.file;
-  if (!got) {
-    try { got = await require('./imgxfer').resolveForPhoto(ctx, a); } catch (e) {
-      db.tx(() => I.audit(d, { job: pre.job.id, attempt: pre.at.id, event: 'transferencia.falha', detail: `${e.code}: ${e.message}`, actor }));
-      throw err(e.status && e.status < 500 ? e.status : 424, e.code || 'download_falhou', `${e.message} Reenvie a MESMA imagem (não gere outra).`, e.extra || {});
-    }
-    if (!got) {
-      if (I.hasOriginal(pre.at)) return { status: 'ok', idempotente: true, ...view(d, I.getJob(d, pre.job.id)) };
-      throw err(400, 'arquivo_necessario', 'Envie a imagem: arquivo (ChatGPT), fonte { tipo: url | base64 } ou arquivo_id "img_…" (de receber_imagem_universal / finalizar_transferencia_imagem).');
-    }
-    file = got.file;
-  }
-  if (pre.at.file_sha256 && file.sha256 !== pre.at.file_sha256) throw err(409, 'arquivo_divergente', 'Esta tentativa já tem outro arquivo guardado (uma geração por autorização). Se este é outro resultado, ele não pode ser usado aqui.');
-  const ratio = file.width / file.height;
-  if (ratio < 1.4 || ratio > 1.6 || file.width < 1200) throw err(422, 'proporcao_invalida', `A imagem precisa ser horizontal 3:2 com pelo menos 1200 px de largura (1536 × 1024 de preferência); recebida ${file.width} × ${file.height}. Nada foi registrado.`);
-  // Bytes no armazenamento durável ANTES de qualquer mudança de estado
-  I.storeOriginal(pre.at, file);
-  db.tx(() => {
-    const job = I.getJob(d, pre.job.id);
-    const at = I.getAttempt(d, pre.at.id);
-    const set = { transfer_source: got.source || '', client_origin: JSON.stringify(got.origin || {}).slice(0, 400) };
-    const approvedBefore = at.state === 'interrupted' && d.prepare("SELECT 1 FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(at.id);
-    if (approvedBefore) { // já estava aprovada quando a reserva expirou: volta direto para "aprovada" (sem nova avaliação)
-      I.setAttempt(d, at.id, { ...set, state: 'approved', error_code: '' });
-      I.move(d, job, 'approved', { actor, attempt: at.id, detail: 'retomada da imagem aprovada (arquivo reenviado)', set: { reserved_until: I.sql(I.RESERVE_MIN * 60e3), last_error: '' } });
-    } else if (['authorized', 'generating', 'unknown', 'interrupted'].includes(at.state)) {
-      I.setAttempt(d, at.id, { ...set, state: 'generated', generated_at: I.sql(), file_id: String(got.externalId || `sha256:${file.sha256.slice(0, 16)}`).slice(0, 200), error_code: '' });
-      if (['generation_authorized', 'generating', 'retry_wait'].includes(job.state)) {
-        I.move(d, job, 'generated', { actor, attempt: at.id, detail: `arquivo recebido (${got.source || 'interno'}, ${file.width}×${file.height}, sha256 ${file.sha256.slice(0, 12)}…)`, set: { reserved_until: I.sql(I.RESERVE_MIN * 60e3), heartbeat_at: I.sql(), worker_id: actor, reservation_token_hash: at.auth_token_hash, last_error: '' } });
-      }
-      I.audit(d, { job: job.id, attempt: at.id, event: 'arquivo.recebido', detail: `${got.source || 'interno'} sha256 ${file.sha256.slice(0, 16)}`, actor });
-    } else if (!at.transfer_source) I.setAttempt(d, at.id, set);
-  }, { immediate: true });
-  if (got.ref) require('./imgxfer').markUsed(got.ref, pre.at.id);
-  return { status: 'ok', recebido: true, sha256: file.sha256, largura: file.width, altura: file.height, tamanho_bytes: file.size ?? file.buffer.length, formato: file.mime, ...view(d, I.getJob(d, pre.job.id)) };
-}
-
-// ---------------------------------------------------------------- avaliação vinculada ao arquivo
-/** Registra a avaliação visual do arquivo exato (SHA-256). Pode ser feita por outro agente/administrador autorizado. */
-function review(ctx, a = {}, { enqueue = null } = {}) {
   const d = db.get();
-  const actor = I.actorOf(ctx);
-  const aid = I.str(a.tentativa_id, 'tentativa_id', { max: 60 });
-  const hash = I.str(a.sha256_arquivo, 'sha256_arquivo', { max: 64 }).toLowerCase();
-  const res = a.resultado ?? null;
-  if (res !== null && !['aprovada', 'rejeitada'].includes(res)) throw err(400, 'resultado_invalido', 'resultado deve ser "aprovada" ou "rejeitada" (ou omitido: o servidor decide pelas notas)');
-  const v = I.validateReview(a);
-  if (res === 'aprovada' && !v.can) throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${v.why}. Registre como "rejeitada".`);
-  const out = db.tx(() => {
-    const at = I.getAttempt(d, aid);
-    if (!at) throw err(404, 'tentativa_inexistente', 'Tentativa não encontrada');
-    let job = I.getJob(d, at.job_id);
-    if (!at.file_sha256 || !I.hasOriginal(at)) throw err(409, 'arquivo_nao_recebido', 'O arquivo desta tentativa ainda não está no servidor; nada pode ser avaliado (envie com entregar_fotografia ou receber_imagem_universal + vínculo).');
-    if (!I.sameHash(hash, at.file_sha256)) throw err(409, 'hash_divergente', 'sha256_arquivo não é o do arquivo guardado nesta tentativa: a avaliação precisa ser da imagem exata recebida.');
-    const prev = d.prepare('SELECT result, total, file_sha256 FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
-    if (prev && ['approved', 'uploading', 'published'].includes(at.state)) return { status: 'ok', idempotente: true, observacao: 'Esta imagem já tinha avaliação aprovada; nada foi alterado.', resultado: prev.result, nota_total: prev.total, ...view(d, job) };
-    if (job.state === 'manual_review' && at.state === 'generated') job = I.move(d, job, 'generated', { actor, attempt: at.id, detail: 'avaliação da imagem guardada (revisão)' });
-    if (at.state !== 'generated' || job.state !== 'generated') throw err(409, 'estado_invalido', `A imagem não está aguardando avaliação (tentativa ${at.state}, trabalho ${job.state}).`);
-    const r = I.applyReview(d, job, at, v, res || (v.can ? 'aprovada' : 'rejeitada'), actor);
-    return { ...r, avaliador: actor, sha256_arquivo: at.file_sha256, ...view(d, I.getJob(d, job.id)) };
-  }, { immediate: true });
-  if (out.estado === 'approved' && (enqueue ?? a.solicitar_publicacao === true)) return { ...out, ...requestPublish(ctx, { tentativa_id: aid }) };
-  if (out.estado === 'approved') out.proximo_passo = 'Imagem aprovada. Peça a publicação com solicitar_publicacao_imagem (o servidor publica sozinho, sem precisar da conversa).';
-  return out;
-}
-
-// ---------------------------------------------------------------- publicação assíncrona
-/** Autoriza o worker a publicar a imagem aprovada. Devolve na hora um identificador persistente de operação. */
-function requestPublish(ctx, a = {}) {
-  const d = db.get();
-  const actor = I.actorOf(ctx);
-  const aid = I.str(a.tentativa_id, 'tentativa_id', { max: 60 });
+  const prev = idemGet(d, 'v2.tarefa', key);
+  if (prev) return prev;
   return db.tx(() => {
-    const at = I.getAttempt(d, aid);
-    if (!at) throw err(404, 'tentativa_inexistente', 'Tentativa não encontrada');
-    const job = I.getJob(d, at.job_id);
-    const W = require('./photoworker');
-    const existing = d.prepare('SELECT * FROM photo_operations WHERE idempotency_key = ?').get(`pub_${at.id}`);
-    if (at.state === 'published') return { status: 'ok', idempotente: true, publicada: true, operacao_id: existing?.id || null, capa: at.cover_url, ...view(d, job) };
-    if (existing && ['queued', 'running', 'retry_wait'].includes(existing.state)) return { status: 'ok', idempotente: true, operacao_id: existing.id, estado_operacao: existing.state, ...view(d, job) };
-    const rv = d.prepare('SELECT result, file_sha256 FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
-    if (at.state !== 'approved' || job.state !== 'approved' || rv?.result !== 'aprovada') throw err(409, 'sem_aprovacao', `Publicação exige imagem aprovada (tentativa ${at.state}, trabalho ${job.state}). Avalie com registrar_avaliacao_imagem.`);
-    if (!I.hasOriginal(at)) throw err(409, 'arquivo_nao_recebido', 'O arquivo aprovado não está no servidor; envie a mesma imagem de novo (entregar_fotografia).');
-    if (rv.file_sha256 && rv.file_sha256 !== at.file_sha256) throw err(409, 'avaliacao_de_outro_arquivo', 'A avaliação registrada é de outro arquivo; avalie a imagem atual.');
-    const op = W.enqueue(d, { kind: 'publicar', jobId: job.id, attemptId: at.id, key: `pub_${at.id}`, actor, maxTries: 5, retry: existing });
-    I.audit(d, { job: job.id, attempt: at.id, event: 'publicacao.solicitada', detail: `operação ${op.id}`, actor });
-    W.nudge();
-    return { status: 'ok', operacao_id: op.id, estado_operacao: op.state, ...view(d, job), proximo_passo: 'Pronto: o servidor publica sozinho (pode desconectar). Para ver o resultado: consultar_trabalho_fotografico com operacao_id.' };
-  }, { immediate: true });
-}
-
-/** Execução pelo worker: reserva o passo "uploading" com todas as verificações e publica a partir do original guardado. */
-async function publishStored(attemptId, actor = 'worker') {
-  const d = db.get();
-  const claim = db.tx(() => {
-    const at = I.getAttempt(d, attemptId);
-    if (!at) return { fatal: err(404, 'tentativa_inexistente', 'Tentativa não encontrada') };
-    const job = I.getJob(d, at.job_id);
-    if (at.state === 'published' || job.state === 'completed') return { done: { status: 'ok', idempotente: true, capa: at.cover_url || job.cover_url, confirmado: true } };
-    if (I.controller(d).state === 'paused') return { wait: 'producao_pausada' };
-    if (job.state !== 'approved' || at.state !== 'approved') return { fatal: err(409, 'estado_invalido', `Não está aprovada para publicar (tentativa ${at.state}, trabalho ${job.state})`) };
-    const r = I.recipeRow(d, job.recipe_id);
-    const stop = (state, code, msg) => { I.setAttempt(d, at.id, { state: 'interrupted', error_code: code }); I.move(d, job, state, { actor, attempt: at.id, detail: msg, set: state === 'retry_wait' ? { next_attempt_at: I.sql(), last_error: code } : { last_error: code } }); return { fatal: err(409, code, msg) }; };
-    if (!r || r.status !== 'published') return stop('skipped', 'receita_indisponivel', 'A receita foi excluída ou despublicada; nada foi publicado');
-    if (r.cover) return stop('skipped', 'capa_existente', 'A receita recebeu capa antes da conclusão; a capa existente foi preservada');
-    if (I.contentHash(job.recipe_id) !== job.content_hash) return stop('retry_wait', 'receita_alterada', 'A receita foi alterada durante o trabalho; a imagem pode não corresponder mais. Nada foi publicado.');
-    I.move(d, job, 'uploading', { actor, attempt: at.id, set: { reserved_until: I.sql(I.RESERVE_MIN * 60e3) } });
-    I.setAttempt(d, at.id, { state: 'uploading' });
-    return { job, at };
-  }, { immediate: true });
-  if (claim.done || claim.wait || claim.fatal) return claim;
-  try {
-    return { done: await I.publishCore(actor, claim.job, claim.at, { key: claim.at.publish_key }) };
-  } catch (e) {
-    return { error: e };
-  }
-}
-
-// ---------------------------------------------------------------- entrega em uma chamada
-/**
- * Receber + avaliar + enfileirar a publicação, numa única chamada. Devolve imediatamente (operacao_id); o worker publica
- * mesmo que o agente desconecte. Sem avaliação: a imagem fica guardada aguardando avaliação (nunca é inventada).
- */
-async function deliver(ctx, a = {}) {
-  const out = await attach(ctx, a);
-  if (out.estado_universal === 'published') return out;
-  const d = db.get();
-  const at = I.getAttempt(d, I.str(a.tentativa_id, 'tentativa_id', { max: 60 }));
-  let r = out;
-  const aval = a.avaliacao && typeof a.avaliacao === 'object' ? a.avaliacao : (a.notas ? a : null);
-  if (aval && at.state === 'generated') {
-    r = { ...out, ...review(ctx, { ...aval, tentativa_id: at.id, sha256_arquivo: at.file_sha256 }, { enqueue: a.publicar !== false }) };
-  } else if (at.state === 'approved' && a.publicar !== false) {
-    r = { ...out, ...requestPublish(ctx, { tentativa_id: at.id }) };
-  } else if (!aval) {
-    r = { ...out, proximo_passo: 'Arquivo guardado no servidor. Falta a avaliação visual: registrar_avaliacao_imagem (tentativa_id + sha256_arquivo + notas). Nenhuma avaliação é inventada pelo servidor.' };
-  }
-  const wait = Math.min(25, Math.max(0, Number(a.aguardar_s) || 0));
-  if (wait && r.operacao_id) {
-    const W = require('./photoworker');
-    const until = Date.now() + wait * 1000;
-    while (Date.now() < until) {
-      await W.kick();
-      const op = d.prepare('SELECT state FROM photo_operations WHERE id = ?').get(r.operacao_id);
-      if (['done', 'failed', 'cancelled'].includes(op?.state)) break;
-      await new Promise((ok) => setTimeout(ok, 300));
+    const again = idemGet(d, 'v2.tarefa', key);
+    if (again) return again;
+    const c = I.controller(d);
+    if (c.state === 'paused') throw err(423, 'producao_pausada', `Produção pausada pelo administrador${c.reason ? `: ${c.reason}` : ''}`);
+    if (c.state === 'circuit_open') throw err(423, 'pausa_por_falhas', `Produção pausada temporariamente após falhas técnicas seguidas. Volta em ${iso(c.circuit_until)}.`, { volta_em: iso(c.circuit_until) });
+    const prov = usableProvider(d, a.fornecedor);
+    const conf = cfg();
+    const active = I.activeCount(d);
+    if (active >= conf.concorrencia) {
+      const first = d.prepare(`SELECT reserved_until FROM photo_jobs WHERE state IN (${I.ACTIVE.map(() => '?').join(',')}) ORDER BY reserved_until LIMIT 1`).get(...I.ACTIVE);
+      throw err(409, 'concorrencia_esgotada', `${active} trabalho(s) ativo(s) (limite de concorrência ${conf.concorrencia}). A vaga mais próxima libera até ${iso(first?.reserved_until)}. Trabalhos parados expiram sozinhos e não bloqueiam a fila.`, { ativos: active, concorrencia: conf.concorrencia, libera_ate: iso(first?.reserved_until) });
     }
-    return { ...r, ...consult(ctx, { operacao_id: r.operacao_id }) };
-  }
-  return r;
+    const w = I.windowInfo(d);
+    if (w.saldo === 0) throw err(429, 'limite_janela', `Limite de ${w.limite} autorizações em ${w.janela_horas} h atingido. Próxima em ${w.proxima_autorizacao_disponivel}.`, { proxima_autorizacao_disponivel: w.proxima_autorizacao_disponivel });
+    const pick = I.pickCandidate(d, actor);
+    if (!pick) throw err(404, 'sem_trabalho', 'Nenhuma receita elegível sem foto no momento.');
+    const { rec } = pick;
+    let job = pick.job;
+    if (!job) {
+      job = { id: newId('pj'), state: 'pending' };
+      d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, priority, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)").run(job.id, rec.id, rec.code, rec.title, pick.priority, sql(), sql());
+      audit(d, { job: job.id, event: 'fila.criado', to: 'pending', detail: `#${rec.code} prioridade ${pick.priority}`, actor });
+      job = getJob(d, job.id);
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const attemptId = newId('pa');
+    const until = sql(conf.reserva_minutos * 60e3);
+    const hash = I.contentHash(rec.id);
+    move(d, job, 'reserved', { actor, detail: `reserva sem autorização (${prov.id})`, set: { worker_id: actor, reservation_token_hash: sha(token), reserved_until: until, heartbeat_at: sql(), content_hash: hash, priority: pick.priority, recipe_title: rec.title, idempotency_key: key, next_attempt_id: attemptId, provider_id: prov.id } });
+    const { prompt, prompt_negativo } = buildPrompt(rec);
+    const out = {
+      status: 'ok',
+      trabalho_id: job.id,
+      tentativa_id: attemptId,
+      codigo_receita: rec.code,
+      titulo: rec.title,
+      ingredientes: ingredientsOf(rec),
+      preparo: stepsOf(rec),
+      descricao_fotografica: descricaoFotografica(rec),
+      prompt_geracao: prompt,
+      prompt_negativo,
+      restricoes: I.RESTRICTIONS,
+      hash_conteudo: hash,
+      credencial: token,
+      prazo_reserva: iso(until),
+      fornecedor: prov.id,
+      modalidades_envio: ['base64', 'url', 'fragmentos', 'http', 'arquivo_id', 'openai'],
+      chave_idempotencia: `pub_${attemptId}`,
+      estado: 'reserved',
+      autorizado: false,
+      proximo_passo: 'Chame autorizar_geracao_fotografica ANTES de gerar. A reserva não consome o limite; só a autorização conta.',
+    };
+    idemSet(d, 'v2.tarefa', key, out);
+    return out;
+  }, { immediate: true });
 }
 
-// ---------------------------------------------------------------- consulta, listas
-const seen = new Map(); // consultas repetidas sem progresso (por trabalho): backoff sugerido
-function view(d, job) {
-  const at = lastAttempt(d, job.id);
-  const op = activeOp(d, job.id) || d.prepare('SELECT * FROM photo_operations WHERE job_id = ? ORDER BY created_at DESC LIMIT 1').get(job.id);
-  const u = universal(d, job, at, op && ['queued', 'running', 'retry_wait'].includes(op.state) ? op : null);
-  return { trabalho_id: job.id, tentativa_id: at?.id || job.pending_attempt_id || null, codigo_receita: job.recipe_code, estado_universal: u, estado_descricao: STATE_TEXT[u] || u, progresso_percentual: PROGRESS[u] ?? null, operacao_id: op?.id || null };
+// ------------------------------------------------------------------ 2. autorização (conta no limite, atômica)
+function authorize(ctx, a = {}) {
+  const key = I.needKey(a.idempotency_key);
+  const actor = I.actorOf(ctx);
+  const d = db.get();
+  const prev = idemGet(d, 'v2.autorizar', key);
+  if (prev) return prev;
+  const jid = str(a.trabalho_id, 'trabalho_id', { max: 60 });
+  const aid = str(a.tentativa_id, 'tentativa_id', { max: 60 });
+  const token = credOf(a);
+  I.recover();
+  return db.tx(() => {
+    const again = idemGet(d, 'v2.autorizar', key);
+    if (again) return again;
+    const job = getJob(d, jid);
+    if (!job) throw err(404, 'trabalho_inexistente', 'Trabalho não encontrado');
+    const existing = getAttempt(d, aid);
+    if (existing) { // nunca uma segunda autorização para a mesma tentativa
+      if (existing.job_id !== job.id || !I.sameHash(sha(token), existing.auth_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida para esta tentativa');
+      const out = { status: 'ok', idempotente: true, autorizado: true, trabalho_id: job.id, tentativa_id: aid, estado_tentativa: existing.state, observacao: 'Esta tentativa já estava autorizada; nenhuma autorização nova foi criada.' };
+      idemSet(d, 'v2.autorizar', key, out);
+      return out;
+    }
+    if (!job.reservation_token_hash || !I.sameHash(sha(token), job.reservation_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida (ou a reserva foi reemitida)');
+    if (job.state !== 'reserved') throw err(409, 'estado_invalido', `O trabalho está em "${job.state}"; só reservas podem ser autorizadas`);
+    if (job.next_attempt_id !== aid) throw err(409, 'tentativa_divergente', 'tentativa_id não é a emitida para esta reserva');
+    if (job.reserved_until < sql()) throw err(410, 'reserva_expirada', 'A reserva expirou; peça outra tarefa (nenhuma geração foi autorizada)');
+    const c = I.controller(d);
+    if (c.state !== 'running') throw err(423, c.state === 'paused' ? 'producao_pausada' : 'pausa_por_falhas', 'Produção pausada; nenhuma geração foi autorizada');
+    if (job.attempts >= I.maxAttempts()) throw err(409, 'tentativas_esgotadas', `A receita já teve ${job.attempts} tentativas (máximo ${I.maxAttempts()})`);
+    const prov = usableProvider(d, a.fornecedor || job.provider_id);
+    const w = limitCheck(d, { prov, actor });
+    if (I.contentHash(job.recipe_id) !== job.content_hash) {
+      move(d, job, 'retry_wait', { actor, detail: 'receita alterada antes da autorização', set: { next_attempt_at: sql(), last_error: 'receita_alterada', next_attempt_id: '' } });
+      return { fail: err(409, 'receita_alterada', 'A receita foi alterada depois da reserva; peça outra tarefa (nada foi autorizado)') };
+    }
+    d.prepare('INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, cost_cents, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(aid, job.id, job.recipe_code, job.reservation_token_hash, sql(), 'authorized', a.origem === 'manual' ? 'manual' : 'auto', `pub_${aid}`, prov.id, prov.cost_cents || 0, sql());
+    const until = sql(cfg().autorizacao_minutos * 60e3);
+    move(d, job, 'generation_authorized', { actor, attempt: aid, set: { attempts: job.attempts + 1, reserved_until: until, provider_id: prov.id }, detail: `autorização ${prov.id} (${w.usadas + 1}/${w.limite} na janela)` });
+    audit(d, { job: job.id, attempt: aid, event: 'autorizacao', detail: `v2 ${prov.id}; expira ${until} UTC`, actor });
+    const out = { status: 'ok', autorizado: true, trabalho_id: job.id, tentativa_id: aid, fornecedor: prov.id, prazo: iso(until), saldo_restante: w.saldo - 1, estado: 'authorized', uma_geracao: true, proximo_passo: 'Gere UMA imagem e entregue com entregar_fotografia (mesma credencial). Se a conversa cair, a entrega pode ser feita depois, por qualquer cliente, sem nova geração.' };
+    idemSet(d, 'v2.autorizar', key, out);
+    return out;
+  }, { immediate: true });
 }
-function nextStep(d, job, at, u, op) {
-  switch (u) {
-    case 'queued': return 'Na fila: obter_proxima_tarefa_fotografica reserva a próxima receita.';
-    case 'reserved': return 'Autorize com autorizar_geracao_fotografica antes de gerar.';
-    case 'authorized': case 'generating': return op ? 'O fornecedor integrado está gerando; o worker acompanha sozinho.' : 'Gere UMA imagem com o prompt da tarefa e entregue com entregar_fotografia.';
-    case 'awaiting_upload': return 'A geração foi registrada, mas o arquivo não chegou: entregue a MESMA imagem com entregar_fotografia (não gere outra).';
-    case 'generation_unknown': return `Resultado desconhecido: se a imagem existe, entregue-a com entregar_fotografia até ${new Date(Date.parse(I.iso(at.authorized_at)) + I.RECOVERY_GRACE_H * 3600e3).toISOString()} (sem nova autorização). Se não existe, nada a fazer: a receita volta à fila sozinha.`;
-    case 'receiving': return 'Transferência aberta: termine com finalizar_transferencia_imagem e entregue o arquivo_id.';
-    case 'received': case 'awaiting_review': return 'Imagem guardada no servidor: avalie com registrar_avaliacao_imagem (tentativa_id + sha256_arquivo).';
-    case 'approved': return 'Aprovada: solicitar_publicacao_imagem (o servidor publica sozinho).';
-    case 'processing': case 'publishing': return 'O servidor está publicando; pode desconectar. Consulte depois.';
-    case 'published': return 'Concluída.';
-    case 'rejected': return 'Reprovada: a imagem não será publicada. Peça nova tarefa.';
-    case 'manual_review': return 'Aguardando decisão do administrador (Painel → Produção de fotos).';
-    default: return `Sem ação para o agente (${u}).`;
+function authorizeOrThrow(ctx, a) { const r = authorize(ctx, a); if (r?.fail) throw r.fail; return r; }
+
+// ------------------------------------------------------------------ 3. vínculo do arquivo recebido à tentativa
+/**
+ * Persiste os bytes recebidos como original da tentativa e marca a geração como confirmada pela evidência do arquivo.
+ * Não consome autorização. Aceita tentativa autorizada, gerando, gerada sem arquivo, ou de resultado desconhecido ainda retomável.
+ */
+async function attachFile(ctx, a, { job, at, actor }) {
+  const d = db.get();
+  const got = await require('./imgxfer').resolveForPhoto(ctx, a).catch((e) => {
+    db.tx(() => audit(d, { job: job.id, attempt: at.id, event: 'transferencia.falha', detail: `${e.code}: ${e.message}`, actor }));
+    throw e;
+  });
+  if (!got) return null;
+  if (at.file_sha256 && got.file.sha256 !== at.file_sha256) throw err(409, 'arquivo_divergente', 'Este arquivo é diferente do que já foi recebido para esta tentativa');
+  I.storeOriginal(at, got.file); // bytes persistidos ANTES de qualquer mudança de estado
+  db.tx(() => {
+    const j = getJob(d, job.id);
+    const t = getAttempt(d, at.id);
+    const reserve = { reserved_until: sql(cfg().autorizacao_minutos * 60e3), heartbeat_at: sql(), worker_id: actor, reservation_token_hash: t.auth_token_hash, last_error: '' };
+    setAttempt(d, t.id, { transfer_source: got.source, client_origin: JSON.stringify(got.origin).slice(0, 400) });
+    if (['authorized', 'generating'].includes(t.state) && ['generation_authorized', 'generating'].includes(j.state)) {
+      setAttempt(d, t.id, { state: 'generated', generated_at: sql(), file_id: String(got.externalId).slice(0, 200), error_code: '' });
+      move(d, j, 'generated', { actor, attempt: t.id, detail: `arquivo recebido (${got.source}, ${got.file.sha256.slice(0, 12)}…)`, set: reserve });
+    } else if (t.state === 'unknown' || (t.state === 'interrupted' && !d.prepare("SELECT 1 FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(t.id))) {
+      const rec = I.recoverable(d, j, t);
+      if (!rec.ok) throw err(409, 'nao_retomavel', `Esta tentativa não pode mais receber arquivo: ${rec.motivo}`);
+      setAttempt(d, t.id, { state: 'generated', generated_at: sql(), file_id: String(got.externalId).slice(0, 200), error_code: '' });
+      move(d, j, 'generated', { actor, attempt: t.id, detail: 'arquivo entregue após resultado desconhecido/expirado (sem nova geração)', set: reserve });
+    } else if (t.state === 'generated') {
+      if (!t.file_id) setAttempt(d, t.id, { file_id: String(got.externalId).slice(0, 200) });
+      d.prepare('UPDATE photo_jobs SET reserved_until = ?, heartbeat_at = ? WHERE id = ?').run(reserve.reserved_until, sql(), j.id);
+    }
+    audit(d, { job: j.id, attempt: t.id, event: 'arquivo.recebido', detail: `${got.source} ${got.file.width}x${got.file.height} sha256 ${got.file.sha256}`, actor });
+  }, { immediate: true });
+  if (got.ref) require('./imgxfer').markUsed(got.ref, at.id);
+  return { arquivo_id: got.ref || null, sha256: got.file.sha256, formato: got.file.mime, largura: got.file.width, altura: got.file.height, tamanho_bytes: got.file.size ?? got.file.buffer.length, modalidade: got.source, estado: 'received' };
+}
+
+/** Trabalho + tentativa a partir dos ids e da credencial (ou do token antigo). */
+function locate(d, a, { needCred = true } = {}) {
+  const job = getJob(d, str(a.trabalho_id, 'trabalho_id', { max: 60 }));
+  const at = getAttempt(d, str(a.tentativa_id, 'tentativa_id', { max: 60 }));
+  if (!job || !at || at.job_id !== job.id) throw err(404, 'tentativa_inexistente', 'Trabalho ou tentativa não encontrados (ou a tentativa não pertence a este trabalho)');
+  if (needCred && !I.sameHash(sha(credOf(a)), at.auth_token_hash)) throw err(403, 'credencial_invalida', 'Credencial inválida para esta tentativa');
+  return { job, at };
+}
+
+// ------------------------------------------------------------------ 4. avaliação vinculada ao hash
+function reviewImage(ctx, a = {}) {
+  const key = I.needKey(a.idempotency_key);
+  const actor = I.actorOf(ctx);
+  const d = db.get();
+  const prev = idemGet(d, 'v2.avaliacao', key);
+  if (prev) return prev;
+  const fileSha = str(a.arquivo_sha256, 'arquivo_sha256', { max: 64 }).toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(fileSha)) throw err(400, 'sha256_invalido', 'arquivo_sha256: SHA-256 (64 hex) do arquivo avaliado');
+  const independent = !a.credencial && !a.token_autorizacao;
+  const v = I.validateReview(a);
+  if (a.resultado && !['aprovada', 'rejeitada'].includes(a.resultado)) throw err(400, 'resultado_invalido', 'resultado deve ser "aprovada" ou "rejeitada"');
+  if (a.resultado === 'aprovada' && !v.can) throw err(422, 'aprovacao_invalida', `Não é possível aprovar: ${v.why}. Registre como "rejeitada".`);
+  const resultado = a.resultado || (v.can ? 'aprovada' : 'rejeitada');
+  return db.tx(() => {
+    const { job, at } = locate(d, a, { needCred: !independent });
+    if (!at.file_sha256 || !I.hasOriginal(at)) throw err(409, 'arquivo_nao_recebido', 'Nenhum arquivo confirmado no servidor para esta tentativa. Entregue a imagem antes de avaliar (o servidor não aceita avaliação de imagem que não recebeu).');
+    if (!I.sameHash(fileSha, at.file_sha256)) throw err(409, 'hash_divergente', 'arquivo_sha256 não é o do arquivo recebido para esta tentativa: a avaliação precisa ser do arquivo exato');
+    const old = d.prepare('SELECT * FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
+    if (old) throw err(409, 'ja_avaliada', `Esta imagem já foi avaliada (${old.result}, nota ${old.total})`);
+    if (at.state !== 'generated' || job.state !== 'generated') throw err(409, 'estado_invalido', `Só imagens recebidas e não avaliadas podem ser avaliadas (tentativa ${at.state}, trabalho ${job.state})`);
+    const out0 = I.applyReview(d, job, at, v, resultado, `${actor}${independent ? ' (avaliador independente)' : ''}`);
+    d.prepare('UPDATE photo_quality_reviews SET file_sha256 = ?, reviewer_kind = ? WHERE attempt_id = ?').run(at.file_sha256, independent ? 'avaliador_independente' : 'agente_gerador', at.id);
+    const out = { ...out0, arquivo_sha256: at.file_sha256, avaliador: independent ? 'independente' : 'agente_gerador', proximo_passo: resultado === 'aprovada' ? 'solicitar_publicacao_imagem' : out0.proximo_passo };
+    idemSet(d, 'v2.avaliacao', key, out);
+    return out;
+  }, { immediate: true });
+}
+
+// ------------------------------------------------------------------ 5. pedido de publicação (fila do worker)
+function requestPublish(ctx, a = {}) {
+  const actor = I.actorOf(ctx);
+  const d = db.get();
+  const out = db.tx(() => {
+    const { job, at } = locate(d, a, { needCred: !!(a.credencial || a.token_autorizacao) });
+    const opKey = a.idempotency_key ? I.needKey(a.idempotency_key) : at.publish_key;
+    const same = d.prepare("SELECT * FROM photo_operations WHERE kind = 'publicar' AND idempotency_key = ?").get(opKey);
+    if (same) return { op: same, idem: true };
+    const live = d.prepare(`SELECT * FROM photo_operations WHERE kind = 'publicar' AND attempt_id = ? AND state IN (${LIVE_OPS.map(() => '?').join(',')})`).get(at.id, ...LIVE_OPS);
+    if (live) return { op: live, idem: true };
+    if (at.state === 'published') return { done: { status: 'ok', idempotente: true, estado: 'published', capa: at.cover_url, observacao: 'Já publicada; nada foi repetido.' } };
+    if (I.controller(d).state === 'paused') throw err(423, 'producao_pausada', 'Produção pausada; a publicação não foi enfileirada');
+    const review = d.prepare('SELECT * FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
+    if (!review || review.result !== 'aprovada') throw err(409, 'sem_aprovacao', 'A publicação exige avaliação aprovada desta imagem (registrar_avaliacao_imagem)');
+    if (!at.file_sha256 || !I.hasOriginal(at)) throw err(409, 'arquivo_nao_recebido', 'O arquivo aprovado não está no servidor; reenvie a MESMA imagem com entregar_fotografia');
+    if (review.file_sha256 && !I.sameHash(review.file_sha256, at.file_sha256)) throw err(409, 'hash_divergente', 'A avaliação não corresponde ao arquivo guardado');
+    const okState = (job.state === 'approved' && at.state === 'approved') || (job.state === 'retry_wait' && at.state === 'interrupted') || job.state === 'uploading';
+    if (!okState) throw err(409, 'estado_invalido', `Estado não permite publicar (trabalho ${job.state}, tentativa ${at.state})`);
+    const id = newId('op');
+    d.prepare("INSERT INTO photo_operations (id, kind, job_id, attempt_id, provider_id, state, idempotency_key, max_runs, requested_by, next_run_at, created_at, updated_at) VALUES (?, 'publicar', ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)")
+      .run(id, job.id, at.id, at.provider_id || '', opKey, cfg().operacao_max_execucoes, String(actor).slice(0, 120), sql(), sql(), sql());
+    audit(d, { job: job.id, attempt: at.id, event: 'publicacao.enfileirada', detail: `operação ${id}`, actor });
+    return { op: getOp(d, id), idem: false };
+  }, { immediate: true });
+  if (out.done) return out.done;
+  kick();
+  return { status: 'ok', operacao_id: out.op.id, estado_operacao: out.op.state, idempotente: out.idem, trabalho_id: out.op.job_id, tentativa_id: out.op.attempt_id, observacao: 'O worker do servidor conclui a publicação mesmo que o cliente desconecte. Consulte com consultar_trabalho_fotografico.' };
+}
+
+// ------------------------------------------------------------------ 6. entrega em uma chamada
+async function deliver(ctx, a = {}) {
+  const key = I.needKey(a.idempotency_key);
+  const actor = I.actorOf(ctx);
+  const d = db.get();
+  const saved = idemGet(d, 'v2.entregar', key);
+  if (saved) return saved;
+  I.recover();
+  let { job, at } = (() => {
+    const job0 = getJob(d, str(a.trabalho_id, 'trabalho_id', { max: 60 }));
+    if (job0 && job0.state === 'reserved' && !getAttempt(d, a.tentativa_id)) {
+      if (a.autorizar_se_necessario !== true) throw err(409, 'autorizacao_necessaria', 'Esta reserva ainda não tem autorização de geração. Chame autorizar_geracao_fotografica (ou repita com autorizar_se_necessario: true se a imagem JÁ foi gerada — a geração é contabilizada no limite).');
+      authorizeOrThrow(ctx, { trabalho_id: a.trabalho_id, tentativa_id: a.tentativa_id, credencial: credOf(a), idempotency_key: `${key}:auth` });
+    }
+    return locate(d, a);
+  })();
+  if (at.state === 'published') return { status: 'ok', idempotente: true, estado: 'published', capa: at.cover_url };
+  if (I.controller(d).state === 'paused') throw err(423, 'producao_pausada', 'Produção pausada pelo administrador; nada foi recebido');
+  const hasSource = a.fonte || a.arquivo || a.arquivo_id;
+  let arquivo = null;
+  if (hasSource) arquivo = await attachFile(ctx, a, { job, at, actor });
+  else if (!at.file_sha256 || !I.hasOriginal(at)) throw err(409, 'arquivo_necessario', 'Informe a imagem: fonte (url/base64), arquivo_id (img_…) ou arquivo (ChatGPT).');
+  at = getAttempt(d, at.id);
+  job = getJob(d, job.id);
+  const result = { status: 'ok', trabalho_id: job.id, tentativa_id: at.id, arquivo: arquivo || { sha256: at.file_sha256, estado: 'received', observacao: 'arquivo já estava no servidor' } };
+  // Avaliação (opcional nesta chamada): sem avaliação, o trabalho espera um avaliador; o worker nunca inventa uma
+  const av = a.avaliacao && typeof a.avaliacao === 'object' ? a.avaliacao : (a.notas ? a : null);
+  if (av && at.state === 'generated') {
+    const r = reviewImage(ctx, { ...av, trabalho_id: job.id, tentativa_id: at.id, credencial: credOf(a), arquivo_sha256: at.file_sha256, idempotency_key: `${key}:rev` });
+    result.avaliacao = { resultado: r.estado === 'approved' ? 'aprovada' : 'rejeitada', nota_total: r.nota_total, revisao_manual: r.revisao_manual || false };
+  } else if (av && at.state !== 'generated') {
+    result.avaliacao = { observacao: `avaliação ignorada: a tentativa está em "${at.state}"` };
   }
+  at = getAttempt(d, at.id);
+  if (at.state === 'approved' || (at.state === 'interrupted' && d.prepare("SELECT 1 FROM photo_quality_reviews WHERE attempt_id = ? AND result = 'aprovada'").get(at.id))) {
+    if (a.publicar !== false) Object.assign(result, requestPublish(ctx, { trabalho_id: job.id, tentativa_id: at.id, credencial: credOf(a) }), { status: 'ok' });
+  }
+  const st = universalState(d, getJob(d, job.id));
+  result.estado = st;
+  result.proximo_passo = nextStep(st, { fileOk: true });
+  db.tx(() => idemSet(d, 'v2.entregar', key, result));
+  return result;
+}
+
+// ------------------------------------------------------------------ 7. consulta e listagem
+function jobView(d, job, { full = true } = {}) {
+  const at = lastAttempt(d, job.id);
+  const op = liveOp(d, job.id) || null;
+  const last = op || lastOp(d, job.id) || null;
+  const st = universalState(d, job, at, op);
+  const review = at && d.prepare('SELECT total, result, fidelity_confirmed, file_sha256, reviewer, reviewer_kind, justification, created_at FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
+  const fileOk = !!(at && at.file_sha256 && I.hasOriginal(at));
+  const errors = d.prepare("SELECT created_at quando, event evento, detail detalhe FROM photo_audit_logs WHERE job_id = ? AND (event LIKE '%falha%' OR event LIKE '%alerta%' OR to_state IN ('retry_wait', 'failed', 'rejected')) ORDER BY id DESC LIMIT 5").all(job.id).map((x) => ({ ...x, quando: iso(x.quando) }));
+  const v = {
+    trabalho_id: job.id,
+    codigo_receita: job.recipe_code,
+    titulo: job.recipe_title,
+    estado: st,
+    estado_interno: { trabalho: job.state, tentativa: at?.state || null, operacao: last ? `${last.kind}:${last.state}` : null },
+    progresso: PROGRESS[st] ?? 0,
+    tentativa_id: at?.id || null,
+    fornecedor: at?.provider_id || job.provider_id || null,
+    tentativas: job.attempts,
+    arquivo: at ? { recebido: fileOk, sha256: at.file_sha256 || null, modalidade: at.transfer_source || null } : null,
+    avaliacao: review ? { resultado: review.result, nota_total: review.total, vinculada_ao_arquivo: !!review.file_sha256 && review.file_sha256 === at.file_sha256, avaliador: review.reviewer_kind } : null,
+    operacao: last ? { operacao_id: last.id, tipo: last.kind, estado: last.state, execucoes: last.runs, proxima_execucao: ['queued', 'retry_wait', 'waiting_provider'].includes(last.state) ? iso(last.next_run_at) : null, erro: last.error_code ? { codigo: last.error_code, mensagem: last.error_message } : null } : null,
+    publicacao: job.state === 'completed' ? { capa: job.cover_url, confirmada: !!recipeRow(d, job.recipe_id)?.cover && recipeRow(d, job.recipe_id).cover === job.cover_url } : null,
+    ultimo_erro: job.last_error || null,
+    reserva_expira_em: iso(job.reserved_until),
+    proxima_tentativa_em: iso(job.next_attempt_at),
+    proxima_acao: nextStep(st, { fileOk, op }),
+    atualizado_em: iso(job.updated_at),
+  };
+  if (full) v.erros_recentes = errors;
+  return v;
 }
 function consult(ctx, a = {}) {
   const d = db.get();
-  const job = findJob(d, a);
-  if (!job) throw err(404, 'trabalho_inexistente', 'Trabalho não encontrado');
-  const at = lastAttempt(d, job.id);
-  const ops = d.prepare('SELECT id, kind, state, tries, max_tries, error_code, error_message, result, next_run_at, created_at, finished_at FROM photo_operations WHERE job_id = ? ORDER BY created_at DESC LIMIT 10').all(job.id);
-  const live = ops.find((o) => ['queued', 'running', 'retry_wait'].includes(o.state));
-  const u = universal(d, job, at, live || null);
-  const rv = at && d.prepare('SELECT total, result, reviewer, file_sha256, justification, created_at FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
-  const pub = ops.find((o) => o.kind === 'publicar' && o.state === 'done');
-  // Consultas repetidas sem mudança de estado: sugere esperar mais (backoff) e avisa depois de muitas
-  const k = job.id;
-  const s = seen.get(k);
-  const same = s && s.u === u;
-  const n = same ? s.n + 1 : 1;
-  seen.set(k, { u, n });
-  if (seen.size > 2000) seen.delete(seen.keys().next().value);
-  const terminal = ['published', 'failed', 'cancelled', 'expired', 'rejected'].includes(u);
-  return {
-    status: 'ok',
-    ...view(d, job),
-    titulo: job.recipe_title,
-    estado_trabalho: job.state,
-    estado_tentativa: at?.state || null,
-    fornecedor: at?.provider_id || job.provider_id,
-    arquivo: at ? { no_servidor: I.hasOriginal(at), sha256: at.file_sha256 || null, modalidade: at.transfer_source || null, recebido_em: I.iso(at.generated_at) } : null,
-    avaliacao: rv ? { resultado: rv.result, nota_total: rv.total, avaliador: rv.reviewer, sha256_arquivo: rv.file_sha256 || null, quando: I.iso(rv.created_at) } : null,
-    operacoes: ops.map((o) => ({ operacao_id: o.id, tipo: o.kind, estado: o.state, tentativas: `${o.tries}/${o.max_tries}`, erro: o.error_code || null, mensagem: o.error_message || null, proxima_execucao: o.state === 'done' ? null : I.iso(o.next_run_at), concluida_em: I.iso(o.finished_at) })),
-    erros: [job.last_error, at?.error_code].filter(Boolean),
-    publicacao: job.state === 'completed' ? { capa: job.cover_url, confirmada: true, ...(pub?.result ? (() => { try { const r = JSON.parse(pub.result); return { largura: r.largura, altura: r.altura, formato: r.formato, marca_dagua: r.marca_dagua }; } catch { return {}; } })() : {}) } : null,
-    proxima_acao: nextStep(d, job, at, u, live),
-    consultar_novamente_em_s: terminal ? null : Math.min(600, 5 * 2 ** Math.min(7, n - 1)),
-    ...(n >= 10 && !terminal ? { aviso_sem_progresso: `Consultado ${n} vezes sem mudança de estado: pare de consultar e siga a próxima ação (ou peça diagnosticar_producao_universal).` } : {}),
-    historico: d.prepare('SELECT created_at quando, event evento, from_state de, to_state para, detail detalhe, actor ator FROM photo_audit_logs WHERE job_id = ? ORDER BY id DESC LIMIT 15').all(job.id).map((x) => ({ ...x, quando: I.iso(x.quando) })),
-  };
+  let job = null;
+  if (a.operacao_id) { const op = getOp(d, a.operacao_id); if (op) job = getJob(d, op.job_id); }
+  if (!job && a.trabalho_id) job = getJob(d, a.trabalho_id);
+  if (!job && a.codigo_receita) job = d.prepare('SELECT * FROM photo_jobs WHERE recipe_code = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1').get(String(a.codigo_receita).toUpperCase().replace(/^#/, ''));
+  if (!job) throw err(404, 'trabalho_inexistente', 'Trabalho não encontrado (informe trabalho_id, operacao_id ou codigo_receita)');
+  return { status: 'ok', ...jobView(d, job) };
 }
-
-const CATEGORIES = {
-  aguardando_autorizacao: (u) => u === 'reserved',
-  aguardando_arquivo: (u) => ['authorized', 'generating', 'awaiting_upload', 'generation_unknown', 'receiving'].includes(u),
-  aguardando_avaliacao: (u) => ['received', 'awaiting_review'].includes(u),
-  aguardando_publicacao: (u) => u === 'approved',
-  processando: (u) => ['processing', 'publishing'].includes(u),
-  revisao: (u) => u === 'manual_review',
-  nova_tentativa: (u) => u === 'retry_wait',
+const GROUPS = {
+  aguardando_autorizacao: ['reserved'], aguardando_geracao: ['authorized', 'generating'], aguardando_arquivo: ['awaiting_upload', 'receiving', 'generation_unknown'],
+  aguardando_avaliacao: ['awaiting_review', 'received'], aprovados: ['approved'], processando: ['processing'], publicando: ['publishing'],
+  revisao: ['manual_review', 'failed'], nova_tentativa: ['retry_wait', 'expired', 'rejected'],
 };
 function listPending(ctx, a = {}) {
   const d = db.get();
-  I.recover();
-  const cat = I.str(a.categoria, 'categoria', { required: false, max: 40 });
-  if (cat && !CATEGORIES[cat]) throw err(400, 'categoria_invalida', `categoria: ${Object.keys(CATEGORIES).join(', ')}`);
+  const filtro = a.estado ? String(a.estado) : '';
+  const rows = d.prepare("SELECT * FROM photo_jobs WHERE state NOT IN ('completed', 'skipped') ORDER BY updated_at DESC LIMIT 500").all();
+  const items = rows.map((j) => jobView(d, j, { full: false })).filter((v) => !filtro || v.estado === filtro || (GROUPS[filtro] || []).includes(v.estado));
+  const grupos = Object.fromEntries(Object.entries(GROUPS).map(([g, sts]) => [g, items.filter((v) => sts.includes(v.estado)).length]));
   const lim = Math.min(200, Math.max(1, Number(a.limite) || 50));
-  const rows = d.prepare("SELECT * FROM photo_jobs WHERE state NOT IN ('pending', 'completed', 'skipped', 'failed') ORDER BY updated_at DESC LIMIT 500").all();
-  const groups = Object.fromEntries(Object.keys(CATEGORIES).map((k) => [k, []]));
-  for (const j of rows) {
-    const at = lastAttempt(d, j.id);
-    const u = universal(d, j, at);
-    const k = Object.keys(CATEGORIES).find((c) => CATEGORIES[c](u));
-    if (!k) continue;
-    groups[k].push({ trabalho_id: j.id, tentativa_id: at?.id || j.pending_attempt_id || null, codigo_receita: j.recipe_code, titulo: j.recipe_title, estado_universal: u, arquivo_no_servidor: !!(at && I.hasOriginal(at)), sha256: at?.file_sha256 || null, fornecedor: at?.provider_id || null, atualizado_em: I.iso(j.updated_at), erro: j.last_error || null });
-  }
-  const queued = d.prepare("SELECT COUNT(*) n FROM photo_jobs WHERE state = 'pending'").get().n;
-  const withoutJob = d.prepare("SELECT COUNT(*) n FROM recipes r WHERE r.status = 'published' AND (r.cover IS NULL OR r.cover = '') AND NOT EXISTS (SELECT 1 FROM photo_jobs j WHERE j.recipe_id = r.id AND j.state NOT IN ('completed', 'failed', 'skipped'))").get().n;
-  const out = { status: 'ok', na_fila: queued, receitas_sem_foto_ainda_sem_trabalho: withoutJob, totais: Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, v.length])) };
-  if (cat) out.itens = groups[cat].slice(0, lim);
-  else out.grupos = Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, v.slice(0, lim)]));
-  return out;
+  return { status: 'ok', total: items.length, grupos, itens: items.slice(0, lim), estados_validos: STATES, filtros_de_grupo: Object.keys(GROUPS) };
 }
 
-// ---------------------------------------------------------------- anexo manual (painel)
-/** Administrador anexa uma fotografia a uma receita (não é geração: não conta no limite). Fica aguardando avaliação. */
-async function manualAttach(ctx, a = {}) {
-  const d = db.get();
-  const actor = I.actorOf(ctx);
-  const code = I.str(a.codigo_receita, 'codigo_receita', { max: 16 }).toUpperCase().replace(/^#/, '');
-  const rec = d.prepare('SELECT id, code, title, status, cover FROM recipes WHERE code = ?').get(code);
-  if (!rec) throw err(404, 'receita_inexistente', 'Receita não encontrada');
-  if (rec.status !== 'published') throw err(409, 'receita_nao_publicada', 'Só receitas publicadas recebem capa pela produção de fotos');
-  if (rec.cover) throw err(409, 'capa_existente', 'A receita já tem capa; a capa existente nunca é substituída por aqui');
-  const got = await require('./imgxfer').resolveForPhoto(ctx, a);
-  if (!got) throw err(400, 'arquivo_necessario', 'Envie a imagem (fonte base64/url ou arquivo_id)');
-  const ratio = got.file.width / got.file.height;
-  if (ratio < 1.4 || ratio > 1.6 || got.file.width < 1200) throw err(422, 'proporcao_invalida', `A imagem precisa ser horizontal 3:2 com pelo menos 1200 px de largura; recebida ${got.file.width} × ${got.file.height}`);
-  const attemptId = I.newId('pa');
-  I.storeOriginal({ id: attemptId }, got.file);
-  const token = crypto.randomBytes(32).toString('base64url');
-  const jobId = db.tx(() => {
-    let job = d.prepare("SELECT * FROM photo_jobs WHERE recipe_id = ? AND state NOT IN ('completed', 'failed', 'skipped')").get(rec.id);
-    if (job && !['pending', 'retry_wait', 'manual_review', 'blocked'].includes(job.state)) throw err(409, 'trabalho_em_andamento', `Já há um trabalho em andamento para esta receita (${job.state}); conclua ou cancele antes.`);
-    if (!job) {
-      const id = I.newId('pj');
-      d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, priority, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)").run(id, rec.id, rec.code, rec.title, I.sql(), I.sql());
-      I.audit(d, { job: id, event: 'fila.criado', to: 'pending', detail: `#${rec.code} anexo manual`, actor });
-      job = I.getJob(d, id);
-    }
-    if (['manual_review', 'blocked'].includes(job.state)) I.move(d, job, 'pending', { actor, detail: 'anexo manual' });
-    I.move(d, job, 'reserved', { actor, set: { worker_id: actor, reservation_token_hash: I.sha(token), reserved_until: I.sql(I.RESERVE_MIN * 60e3), heartbeat_at: I.sql(), content_hash: I.contentHash(rec.id), pending_attempt_id: attemptId, provider_id: 'manual', reserved_by: ctx?.user?.id || null } });
-    I.authorizeAttempt(d, job, { attemptId, token, actor, origin: 'manual_painel', provider: require('./photoproviders').get('manual'), userId: ctx?.user?.id, countsLimit: 0 });
-    I.setAttempt(d, attemptId, { state: 'generated', generated_at: I.sql(), file_id: got.externalId, file_sha256: got.file.sha256, transfer_source: got.source, client_origin: JSON.stringify(got.origin).slice(0, 400) });
-    I.move(d, job, 'generated', { actor, attempt: attemptId, detail: `anexo manual (${got.file.width}×${got.file.height})` });
-    return job.id;
+// ------------------------------------------------------------------ 8. worker
+const worker = { id: `w_${process.pid}_${crypto.randomBytes(3).toString('hex')}`, timer: null, running: false, startedAt: null, ticks: 0, lastTick: null };
+const _test = { crashOn: null }; // testes: simula queda do processo no meio de uma operação
+function beat(d, extra = {}) {
+  try {
+    const cols = { worker_id: worker.id, heartbeat_at: sql(), ...extra };
+    const keys = Object.keys(cols);
+    d.prepare(`UPDATE photo_worker_state SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = 1`).run(...keys.map((k) => cols[k]));
+  } catch { /* antes da migração */ }
+}
+function claim(d) {
+  return db.tx(() => {
+    const t = sql();
+    const op = d.prepare(`SELECT * FROM photo_operations WHERE (state IN ('queued', 'retry_wait', 'waiting_provider') AND next_run_at <= ?) OR (state = 'running' AND lease_until < ?) ORDER BY next_run_at, created_at LIMIT 1`).get(t, t);
+    if (!op) return null;
+    const lease = sql(cfg().worker_lease_segundos * 1000);
+    const n = d.prepare('UPDATE photo_operations SET state = ?, lease_owner = ?, lease_until = ?, heartbeat_at = ?, runs = runs + 1, updated_at = ? WHERE id = ? AND state = ? AND updated_at = ?')
+      .run('running', worker.id, lease, t, t, op.id, op.state, op.updated_at).changes;
+    if (!n) return null;
+    if (op.state === 'running') audit(d, { job: op.job_id, attempt: op.attempt_id, event: 'worker.lease_retomado', detail: `operação ${op.id} (lease de ${op.lease_owner} venceu)`, actor: worker.id });
+    return { ...getOp(d, op.id), resumed: op.state === 'running', previous: op.state };
   }, { immediate: true });
-  if (got.ref) require('./imgxfer').markUsed(got.ref, attemptId);
-  return { status: 'ok', sha256: got.file.sha256, ...view(d, I.getJob(d, jobId)), proximo_passo: 'Avalie a imagem (notas) para aprovar e publicar.' };
 }
-
-// ---------------------------------------------------------------- modo integrado
-/** O Chef pede a imagem a um fornecedor configurado (autorização conta no limite global e do fornecedor). */
-function integratedGenerate(ctx, a = {}) {
-  const Prov = require('./photoproviders');
-  const p = Prov.assertUsable(Prov.get(I.str(a.fornecedor, 'fornecedor', { max: 40 })), 'integrado');
-  const t = I.requestNext(ctx, { idempotency_key: a.idempotency_key, origem: 'auto' }, { authorize: true, tool: `integrado:${p.id}`, provider: p });
-  const d = db.get();
-  const W = require('./photoworker');
-  const op = db.tx(() => W.enqueue(d, { kind: 'gerar', jobId: t.trabalho_id, attemptId: t.tentativa_id, providerId: p.id, key: `gen_${t.tentativa_id}`, actor: I.actorOf(ctx), maxTries: 1, deadlineS: (p.config.timeout_s || 120) + 1800 }), { immediate: true });
-  W.nudge();
-  return { status: 'ok', fornecedor: p.id, trabalho_id: t.trabalho_id, tentativa_id: t.tentativa_id, codigo_receita: t.codigo_receita, titulo: t.titulo, operacao_id: op.id, estado_universal: 'authorized', proximo_passo: 'O worker pede a imagem ao fornecedor e acompanha o resultado; depois a imagem aguarda avaliação.' };
+function finishOp(d, op, state, { code = '', message = '', result = null, retryMs = 0 } = {}) {
+  db.tx(() => {
+    const cur = getOp(d, op.id);
+    if (!cur || cur.lease_owner !== worker.id || cur.state !== 'running') return; // outro worker assumiu
+    const cols = { state, lease_owner: '', lease_until: null, error_code: code, error_message: String(message).slice(0, 300) };
+    if (result) cols.result = JSON.stringify(result).slice(0, 4000);
+    if (['done', 'failed', 'cancelled'].includes(state)) cols.finished_at = sql();
+    if (['retry_wait', 'waiting_provider', 'queued'].includes(state)) cols.next_run_at = sql(retryMs);
+    setOp(d, op.id, cols);
+    audit(d, { job: op.job_id, attempt: op.attempt_id, event: `worker.${op.kind}.${state}`, detail: `${op.id}${code ? ` ${code}: ${message}` : ''}`.slice(0, 480), actor: worker.id });
+  }, { immediate: true });
 }
+const opBackoff = (runs) => Math.min(30 * 60e3, 5e3 * 2 ** Math.max(0, runs - 1));
 
-/** Imagem vinda de um fornecedor integrado (resposta, consulta ou webhook): valida, ajusta para 3:2 sem deformar e vincula. */
-async function ingestProviderImage(attemptId, buffer, providerId) {
-  const d = db.get();
-  const at = I.getAttempt(d, attemptId);
-  if (!at) throw err(404, 'tentativa_inexistente', 'Tentativa não encontrada');
-  const x = require('./imgxfer');
-  let file = await x.validateImage(buffer);
-  let note = '';
-  const ratio = file.width / file.height;
-  if (ratio < 1.4 || ratio > 1.6 || file.width < 1200) { // recorte 3:2 (nunca estica), e só se houver resolução para isso
-    const sharp = require('sharp');
-    const w = Math.min(file.width, Math.round(file.height * 1.5));
-    const h = Math.round(w / 1.5);
-    if (w < 1200) throw err(422, 'resolucao_insuficiente', `O fornecedor devolveu ${file.width} × ${file.height}; não dá para obter 3:2 com 1200 px de largura sem ampliar`);
-    const out = await sharp(buffer).rotate().resize({ width: w, height: h, fit: 'cover', position: 'attention' }).png().toBuffer();
-    file = await x.validateImage(out);
-    note = ` (recortada para 3:2 a partir de ${Math.round(ratio * 100) / 100}:1)`;
+async function runPublish(d, op) {
+  const actor = `worker ${worker.id}`;
+  // Fase 1: deixa o trabalho pronto para publicar (inclusive retomando uma publicação interrompida)
+  const ready = db.tx(() => {
+    let job = getJob(d, op.job_id);
+    let at = getAttempt(d, op.attempt_id);
+    if (!job || !at) return { final: 'failed', code: 'trabalho_inexistente', msg: 'trabalho ou tentativa não existe mais' };
+    if (at.state === 'published' || job.state === 'completed') return { final: 'done', result: { estado: 'published', capa: at.cover_url || job.cover_url, observacao: 'já estava publicada' } };
+    if (['skipped', 'failed', 'manual_review', 'blocked'].includes(job.state)) return { final: 'cancelled', code: `trabalho_${job.state}`, msg: `trabalho em ${job.state}` };
+    if (job.state === 'uploading') { // queda no meio da publicação anterior
+      const r = recipeRow(d, job.recipe_id);
+      if (r?.cover && r.cover === at.planned_url) {
+        setAttempt(d, at.id, { state: 'published', cover_url: r.cover, published_at: sql() });
+        move(d, job, 'completed', { actor, attempt: at.id, detail: 'reconciliada pelo worker: capa já estava publicada', set: { cover_url: r.cover } });
+        return { final: 'done', result: { estado: 'published', capa: r.cover, reconciliada: true } };
+      }
+      if (I.finishFromStaging(d, job, at, actor)) return { final: 'done', result: { estado: 'published', capa: getJob(d, job.id).cover_url, concluida_do_arquivo_preparado: true } };
+      setAttempt(d, at.id, { state: 'approved' });
+      move(d, job, 'approved', { actor, attempt: at.id, detail: 'publicação interrompida: refeita pelo worker a partir do original' });
+      job = getJob(d, job.id); at = getAttempt(d, at.id);
+    }
+    if (job.state === 'retry_wait' && at.state === 'interrupted') {
+      const rec = I.recoverable(d, job, at);
+      if (!rec.ok && !rec.ocupado) return { final: 'failed', code: 'nao_retomavel', msg: rec.motivo };
+      if (rec.ocupado) return { retry: true, code: 'concorrencia', msg: rec.motivo };
+      setAttempt(d, at.id, { state: 'approved', error_code: '' });
+      move(d, job, 'approved', { actor, attempt: at.id, detail: 'retomada da imagem aprovada pelo worker' });
+      job = getJob(d, job.id); at = getAttempt(d, at.id);
+    }
+    if (job.state !== 'approved' || at.state !== 'approved') return { final: 'failed', code: 'estado_invalido', msg: `trabalho ${job.state}, tentativa ${at.state}` };
+    const review = d.prepare('SELECT * FROM photo_quality_reviews WHERE attempt_id = ?').get(at.id);
+    if (!review || review.result !== 'aprovada') return { final: 'failed', code: 'sem_aprovacao', msg: 'sem avaliação aprovada' };
+    if (review.file_sha256 && !I.sameHash(review.file_sha256, at.file_sha256)) return { final: 'failed', code: 'hash_divergente', msg: 'avaliação não corresponde ao arquivo' };
+    if (I.controller(d).state === 'paused') return { retry: true, code: 'producao_pausada', msg: 'produção pausada' };
+    const r = recipeRow(d, job.recipe_id);
+    const stop = (state, code, msg) => { setAttempt(d, at.id, { state: 'interrupted', error_code: code }); move(d, job, state, { actor, attempt: at.id, detail: msg, set: state === 'retry_wait' ? { next_attempt_at: sql(), last_error: code } : {} }); return { final: 'cancelled', code, msg }; };
+    if (!r || r.status !== 'published') return stop('skipped', 'receita_indisponivel', 'receita excluída ou despublicada');
+    if (r.cover) return stop('skipped', 'capa_existente', 'a receita já tem capa (preservada)');
+    if (I.contentHash(job.recipe_id) !== job.content_hash) return stop('retry_wait', 'receita_alterada', 'a receita foi alterada depois da autorização');
+    move(d, job, 'uploading', { actor, attempt: at.id, set: { reserved_until: sql(I.RESERVE_MIN * 60e3) } });
+    setAttempt(d, at.id, { state: 'uploading' });
+    return { job: getJob(d, job.id), at: getAttempt(d, at.id) };
+  }, { immediate: true });
+  if (ready.final) return finishOp(d, op, ready.final, { code: ready.code, message: ready.msg, result: ready.result });
+  if (ready.retry) return finishOp(d, op, 'retry_wait', { code: ready.code, message: ready.msg, retryMs: opBackoff(op.runs) });
+  // Fase 2: processamento + publicação transacional (mesmo núcleo do controlador)
+  try {
+    if (_test.crashOn === 'publicar') { const e = new Error('queda simulada'); e.code = 'durante_upload'; throw e; }
+    const res = await I.publishCore(actor, ready.job, ready.at, { key: ready.at.publish_key });
+    if (res?.confirmado) return finishOp(d, op, 'done', { result: { estado: 'published', capa: res.capa, largura: res.largura, altura: res.altura, formato: res.formato, marca_dagua: res.marca_dagua } });
+    return finishOp(d, op, 'retry_wait', { code: 'confirmacao_falhou', message: 'publicação sem confirmação; será verificada de novo', retryMs: opBackoff(op.runs) });
+  } catch (e) {
+    if (e.code === 'durante_upload') throw e; // queda simulada: lease fica vencendo, como num processo morto
+    const j = getJob(d, op.job_id);
+    const terminal = !['approved', 'uploading'].includes(j.state); // reprovada (imagem repetida, proporção) ou pulada
+    if (terminal || op.runs >= op.max_runs) return finishOp(d, op, 'failed', { code: e.code || 'erro', message: e.message });
+    return finishOp(d, op, 'retry_wait', { code: e.code || 'erro', message: e.message, retryMs: opBackoff(op.runs) });
   }
-  const u = systemUser();
-  if (!u) throw err(409, 'sem_administrador', 'Nenhum administrador cadastrado para registrar o arquivo');
-  const job = I.getJob(d, at.job_id);
-  return attach({ user: u, label: `fornecedor:${providerId}` }, { trabalho_id: job.id, tentativa_id: at.id }, {
-    internal: true,
-    got: { file, source: `fornecedor:${providerId}`, externalId: at.external_ref || `sha256:${file.sha256.slice(0, 16)}`, origin: { autenticacao: 'interno', fornecedor: providerId, observacao: `gerada pelo fornecedor integrado${note}` } },
-    actor: `fornecedor:${providerId}`,
-  });
 }
 
-// ---------------------------------------------------------------- reconciliação e diagnóstico
-async function reconcile(ctx) {
-  const actor = I.actorOf(ctx);
-  const rec = I.recover({ actor });
-  const w = await require('./photoworker').reconcile(actor);
-  const x = require('./imgxfer').sweep({ force: true }) || {};
-  return { status: 'ok', controlador: rec, fila_interna: w, transferencias: x };
-}
-
-async function diagnose(ctx, baseUrl = '') {
+async function tick() {
+  if (worker.running) return 0;
+  worker.running = true;
+  let n = 0;
   const d = db.get();
-  const base = await P.diagnose();
-  const W = require('./photoworker');
-  const Prov = require('./photoproviders');
-  const L = P.limits();
+  try {
+    worker.ticks++;
+    worker.lastTick = Date.now();
+    beat(d);
+    for (let i = 0; i < 5; i++) {
+      const op = claim(d);
+      if (!op) break;
+      n++;
+      const hb = setInterval(() => { try { db.get().prepare('UPDATE photo_operations SET lease_until = ?, heartbeat_at = ? WHERE id = ? AND lease_owner = ? AND state = ?').run(sql(cfg().worker_lease_segundos * 1000), sql(), op.id, worker.id, 'running'); } catch { /* banco fechado */ } }, Math.max(1000, cfg().worker_lease_segundos * 300)).unref();
+      try {
+        if (op.kind === 'publicar') await runPublish(d, op);
+        else if (op.kind === 'gerar') await require('./photoproviders').runGenerate(d, op, { finishOp, worker, actor: `worker ${worker.id}` });
+        else finishOp(d, op, 'failed', { code: 'tipo_desconhecido', message: op.kind });
+        beat(d, { last_op: op.id, processed: (d.prepare('SELECT processed FROM photo_worker_state WHERE id = 1').get()?.processed || 0) + 1 });
+      } catch (e) {
+        if (e.code === 'durante_upload') { beat(d, { last_error: 'queda simulada' }); break; }
+        beat(d, { last_error: `${op.id}: ${String(e.message).slice(0, 150)}` });
+        try { finishOp(d, op, op.runs >= op.max_runs ? 'failed' : 'retry_wait', { code: e.code || 'erro_worker', message: e.message, retryMs: opBackoff(op.runs) }); } catch { /* lease vence e outra execução retoma */ }
+      } finally { clearInterval(hb); }
+    }
+  } catch (e) {
+    beat(d, { last_error: String(e.message).slice(0, 150) });
+  } finally { worker.running = false; }
+  return n;
+}
+let kickPending = false;
+function kick() { if (kickPending || !worker.timer) return; kickPending = true; setImmediate(() => { kickPending = false; tick().catch(() => {}); }); }
+/** Roda o worker até a fila esvaziar (testes, reconciliação manual). */
+async function drain(max = 50) { let total = 0; for (let i = 0; i < max; i++) { const n = await tick(); total += n; if (!n) break; } return total; }
+let generation = 0;
+function start() {
+  if (worker.timer) return worker;
+  const gen = ++generation;
+  worker.startedAt = new Date().toISOString();
+  try { db.get().prepare('UPDATE photo_worker_state SET worker_id = ?, started_at = ?, heartbeat_at = ? WHERE id = 1').run(worker.id, sql(), sql()); } catch { /* antes da migração */ }
+  const loop = () => { tick().catch(() => {}).finally(() => { if (worker.timer && gen === generation) worker.timer = setTimeout(loop, cfg().worker_intervalo_ms).unref(); }); };
+  worker.timer = setTimeout(loop, Math.min(500, cfg().worker_intervalo_ms)).unref();
+  return worker;
+}
+function stop() { generation++; if (worker.timer) clearTimeout(worker.timer); worker.timer = null; }
+
+// ------------------------------------------------------------------ 9. reconciliação
+function reconcile(ctx = null) {
+  const actor = ctx ? I.actorOf(ctx) : 'reconciliação automática';
+  const d = db.get();
+  const base = I.recover({ actor });
+  const out = { ...base, operacoes_lease_vencido: 0, operacoes_encerradas: 0, tentativas_irrecuperaveis: 0, transferencias: null };
+  db.tx(() => {
+    const t = sql();
+    out.operacoes_lease_vencido = d.prepare("UPDATE photo_operations SET state = 'queued', lease_owner = '', lease_until = NULL, next_run_at = ?, updated_at = ? WHERE state = 'running' AND lease_until < ?").run(t, t, t).changes;
+    for (const op of d.prepare(`SELECT o.* FROM photo_operations o JOIN photo_jobs j ON j.id = o.job_id WHERE o.state IN (${LIVE_OPS.map(() => '?').join(',')}) AND j.state IN ('completed', 'skipped', 'failed')`).all(...LIVE_OPS)) {
+      const j = getJob(d, op.job_id);
+      setOp(d, op.id, { state: j.state === 'completed' ? 'done' : 'cancelled', finished_at: t, error_code: j.state === 'completed' ? '' : `trabalho_${j.state}`, lease_owner: '', lease_until: null });
+      out.operacoes_encerradas++;
+    }
+    // Recuperação com prazo: imagem nunca confirmada no servidor depois do prazo vira "irrecuperável" (não é oferecida como disponível)
+    for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state = 'retry_wait' AND last_error = 'reserva_expirada'").all()) {
+      const at = lastAttempt(d, j.id);
+      if (!at || I.hasOriginal(at)) continue;
+      if (Date.parse(iso(at.authorized_at)) + I.graceH() * 3600e3 > now()) continue;
+      setAttempt(d, at.id, { error_code: 'arquivo_irrecuperavel' });
+      d.prepare("UPDATE photo_jobs SET last_error = 'arquivo_irrecuperavel', updated_at = ? WHERE id = ?").run(t, j.id);
+      audit(d, { job: j.id, attempt: at.id, event: 'recuperacao.expirada', detail: `nenhum arquivo confirmado em ${I.graceH()} h: tentativa encerrada sem publicação (a autorização continua contada); a receita segue elegível para nova geração`, actor });
+      out.tentativas_irrecuperaveis++;
+    }
+  }, { immediate: true });
+  try { out.transferencias = require('./imgxfer').sweep({ force: true }); } catch { /* opcional */ }
+  kick();
+  return { status: 'ok', ...out };
+}
+
+// ------------------------------------------------------------------ 10. diagnóstico por componente
+async function diagnose(ctx = null) {
+  const d = db.get();
+  const base = await prod.diagnose();
+  const ws = (() => { try { return d.prepare('SELECT * FROM photo_worker_state WHERE id = 1').get(); } catch { return null; } })();
   const ops = Object.fromEntries(d.prepare('SELECT state, COUNT(*) n FROM photo_operations GROUP BY state').all().map((r) => [r.state, r.n]));
-  const stuck = d.prepare("SELECT id, kind, job_id, lease_owner, lease_until FROM photo_operations WHERE state = 'running' AND lease_until < ?").all(I.sql());
-  const failedOps = d.prepare("SELECT id, kind, job_id, error_code, error_message, finished_at FROM photo_operations WHERE state = 'failed' ORDER BY finished_at DESC LIMIT 10").all();
-  const byU = {};
-  for (const j of d.prepare("SELECT * FROM photo_jobs WHERE state NOT IN ('completed', 'skipped') OR updated_at > datetime('now', '-1 day')").all()) { const u = universal(d, j); byU[u] = (byU[u] || 0) + 1; }
-  const providers = Prov.list().map((p) => {
-    let usable = true; let why = null;
-    try { Prov.assertUsable(p); } catch (e) { usable = false; why = e.message; }
-    const pw = p.limits?.limite > 0 ? I.windowInfo(d, { limit: p.limits.limite, hours: p.limits.janela_horas || L.janela_horas, where: 'AND provider_id = ?', args: [p.id] }) : null;
-    const fails = d.prepare("SELECT COUNT(*) n FROM photo_generation_attempts WHERE provider_id = ? AND state IN ('failed', 'unknown') AND authorized_at > datetime('now', '-7 days')").get(p.id).n;
-    return { id: p.id, nome: p.name, modalidade: p.mode, ativo: p.enabled, utilizavel: usable, motivo: why, pago: p.paid, limite: pw, falhas_7_dias: fails };
+  const stuck = d.prepare("SELECT COUNT(*) n FROM photo_operations WHERE state = 'running' AND lease_until < ?").get(sql()).n;
+  const oldest = d.prepare("SELECT MIN(created_at) t FROM photo_operations WHERE state IN ('queued', 'retry_wait')").get().t;
+  const providers = d.prepare('SELECT * FROM photo_providers ORDER BY id').all().map((p) => {
+    const w = p.window_limit > 0 ? I.windowInfo(d, { providerId: p.id, limit: p.window_limit, hours: p.window_hours }) : null;
+    const fails = d.prepare("SELECT COUNT(*) n FROM photo_generation_attempts WHERE provider_id = ? AND state IN ('failed', 'unknown') AND authorized_at > ?").get(p.id, sql(-7 * 86400e3)).n;
+    return { id: p.id, tipo: p.kind, modo: p.mode, ativo: !!p.enabled, integracao_direta: p.mode === 'integrado' && INTEGRATED_KINDS.includes(p.kind), pago: !!p.paid, pago_autorizado: !!p.paid_authorized_by, credencial_configurada: p.credential_env ? !!process.env[p.credential_env] : null, limite: w, falhas_7_dias: fails };
   });
-  const wk = W.state();
-  const xd = (() => { try { return require('./imgxfer').diagnose(ctx); } catch (e) { return { erro: e.message }; } })();
-  const comp = (ok, detail) => ({ estado: ok ? 'ok' : 'atencao', ...detail });
-  const now = Date.now();
-  const hbAge = wk.heartbeat_at ? Math.round((now - Date.parse(I.iso(wk.heartbeat_at))) / 1000) : null;
-  const calls = (() => { try { return d.prepare("SELECT COUNT(*) n, SUM(status != 'ok') e FROM mcp_call_log WHERE created_at > datetime('now', '-1 hour')").get(); } catch { return { n: 0, e: 0 }; } })();
-  const unknown = d.prepare("SELECT COUNT(*) n FROM photo_generation_attempts WHERE state = 'unknown'").get().n;
-  const cost = (since) => d.prepare(`SELECT COALESCE(SUM(cost_cents), 0) c FROM photo_generation_attempts WHERE authorized_at > datetime('now', '${since}')`).get().c;
-  const custos = { hoje_centavos: cost('start of day'), mes_centavos: cost('start of month'), orcamento_diario_centavos: L.orcamento_diario_centavos, orcamento_mensal_centavos: L.orcamento_mensal_centavos };
+  const heartbeatAge = ws?.heartbeat_at ? Math.round((now() - Date.parse(iso(ws.heartbeat_at))) / 1000) : null;
+  const xfer = ctx?.user ? require('./imgxfer').diagnose(ctx) : null;
+  const pend = listPending(ctx, { limite: 1 });
   let next = base.proxima_acao_recomendada;
-  if (stuck.length) next = 'Há operações com lease vencido: rode reconciliar_trabalhos_fotograficos (o worker também as retoma sozinho).';
-  else if (!wk.ativo) next = 'O worker não está rodando neste processo: reinicie o servidor.';
-  else if (byU.awaiting_review) next = `Há ${byU.awaiting_review} imagem(ns) guardada(s) aguardando avaliação: registrar_avaliacao_imagem.`;
-  else if (byU.approved) next = `Há ${byU.approved} imagem(ns) aprovada(s) aguardando pedido de publicação: solicitar_publicacao_imagem.`;
+  if (!worker.timer) next = 'Worker parado neste processo: reinicie o servidor (o worker inicia junto).';
+  else if (stuck) next = `${stuck} operação(ões) com lease vencido: reconciliar_trabalhos_fotograficos (o worker também retoma sozinho).`;
+  else if (pend.grupos.aguardando_avaliacao) next = `${pend.grupos.aguardando_avaliacao} imagem(ns) aguardando avaliação: registrar_avaliacao_imagem.`;
+  else if (pend.grupos.aguardando_arquivo) next = `${pend.grupos.aguardando_arquivo} trabalho(s) aguardando o arquivo: entregue a MESMA imagem com entregar_fotografia (só se ela existir; nada aqui confirma que existe).`;
   return {
     status: 'ok',
-    motor: VERSION,
-    agora_utc: base.agora_utc,
+    versao: VERSION,
+    agora_utc: new Date(now()).toISOString(),
     componentes: {
-      gateway_mcp: comp(calls.e < Math.max(5, calls.n / 2), { chamadas_ultima_hora: calls.n, erros_ultima_hora: calls.e || 0, ultimo_erro: base.ultimo_erro }),
-      registro_fornecedores: comp(providers.some((p) => p.utilizavel), { ativos: providers.filter((p) => p.ativo).map((p) => p.id) }),
-      fila_persistente: comp(!stuck.length, { operacoes_por_estado: ops, leases_vencidos: stuck.length }),
-      ingestao_universal: comp(true, { transferencias: xd.transferencias || xd.resumo || null, proxima_acao: xd.proxima_acao || null }),
-      armazenamento: comp(base.armazenamento.gravavel, base.armazenamento),
-      validacao_imagens: comp(base.processamento_imagens.disponivel, base.processamento_imagens),
-      worker: comp(wk.ativo && (hbAge === null || hbAge < 120), { ...wk, heartbeat_ha_s: hbAge }),
-      publicacao: comp(!base.banco.transacoes_pendentes_de_publicacao || !!ops.running, { publicacoes_em_andamento: base.banco.transacoes_pendentes_de_publicacao, integridade_banco: base.banco.integridade }),
-      recuperacao: comp(true, { retomaveis: base.trabalhos_interrompidos_retomaveis, geracoes_desconhecidas: unknown }),
-      monitoramento: comp(true, { ultima_operacao: base.ultima_operacao }),
+      gateway_mcp: { ferramentas: require('./mcp').TOOLS.length, versao: VERSION },
+      registro_fornecedores: { total: providers.length, ativos: providers.filter((p) => p.ativo).length, fornecedores: providers },
+      fila_persistente: { trabalhos_por_grupo: pend.grupos, operacoes_por_estado: ops, operacao_mais_antiga_na_fila: iso(oldest) },
+      recebimento_universal: xfer ? { modalidades: xfer.modalidades_operacionais, transferencias_interrompidas: xfer.transferencias_interrompidas.length, falhas_7_dias: xfer.falhas_7_dias_por_codigo } : 'requer usuário',
+      armazenamento_temporario: base.armazenamento,
+      validacao_qualidade: { nota_minima: prod.MIN_SCORE, vinculada_ao_hash: true, servico_de_visao_automatico: 'não configurado (o worker aguarda um avaliador; nunca inventa avaliação)' },
+      worker: { neste_processo: !!worker.timer, id: worker.id, iniciado_em: worker.startedAt, ultimo_heartbeat_segundos: heartbeatAge, ultima_operacao: ws?.last_op || null, ultimo_erro: ws?.last_error || null, processadas: ws?.processed || 0, leases_vencidos: stuck },
+      publicacao_transacional: { processamento_imagens: base.processamento_imagens, banco: base.banco },
+      recuperacao: { trabalhos_retomaveis: base.trabalhos_interrompidos_retomaveis, reservas_vencidas_sem_tratar: base.reservas_vencidas_sem_tratar },
+      monitoramento: { ultimo_erro: base.ultimo_erro, ultima_operacao: base.ultima_operacao },
+      limites: { ...base.limite, configuracao: cfg() },
     },
-    controlador: { estado: base.estado_controlador, motivo: base.motivo, alerta: base.alerta },
-    limites: { ...base.limite, configuracao: L },
-    fornecedores: providers,
-    custos,
-    trabalhos_por_estado_universal: byU,
-    operacoes_com_falha: failedOps.map((o) => ({ ...o, finished_at: I.iso(o.finished_at) })),
-    operacoes_presas: stuck.map((o) => ({ ...o, lease_until: I.iso(o.lease_until) })),
+    estado_controlador: base.estado_controlador,
+    alerta: base.alerta,
     proxima_acao_recomendada: next,
-    limitacoes: [
-      'O servidor não inicia nem continua uma execução de outro sistema (ChatGPT, Claude, Gemini…): depois de gerar, o agente precisa entregar a imagem; a partir daí o servidor conclui sozinho.',
-      'Uma geração sem arquivo confirmado nunca é apresentada como imagem disponível; após o período de retomada ela expira.',
-      'Gerações feitas fora deste fluxo não são contadas. A avaliação visual é um julgamento do avaliador (agente/administrador), não uma garantia objetiva de realismo.',
-    ],
+    limitacoes: capabilities().limitacoes,
   };
 }
 
-module.exports = { VERSION, STATES, STATE_TEXT, universal, capabilities, nextTask, authorize, attach, review, requestPublish, publishStored, deliver, consult, listPending, manualAttach, integratedGenerate, ingestProviderImage, reconcile, diagnose, systemUser };
+// ------------------------------------------------------------------ administração: fornecedores, configuração, modo manual
+const PROV_FIELDS = { nome: 'name', tipo: 'kind', modo: 'mode', ativo: 'enabled', endpoint: 'endpoint', endpoint_consulta: 'poll_endpoint', credencial_env: 'credential_env', segredo_webhook_env: 'webhook_secret_env', largura: 'width', altura: 'height', parametros: 'params', limite_janela: 'window_limit', janela_horas: 'window_hours', timeout_segundos: 'timeout_s', max_tentativas: 'max_retries', custo_centavos: 'cost_cents', pago: 'paid', orcamento_diario_centavos: 'daily_budget_cents', orcamento_mensal_centavos: 'monthly_budget_cents', suporta_callback: 'supports_callback', suporta_consulta: 'supports_polling', permitir_rede_local: 'allow_private_network', formatos: 'formats' };
+const provOut = (p) => ({ id: p.id, nome: p.name, tipo: p.kind, modo: p.mode, ativo: !!p.enabled, endpoint: p.endpoint, endpoint_consulta: p.poll_endpoint, credencial_env: p.credential_env, credencial_configurada: p.credential_env ? !!process.env[p.credential_env] : null, segredo_webhook_env: p.webhook_secret_env, formatos: JSON.parse(p.formats || '[]'), largura: p.width, altura: p.height, parametros: JSON.parse(p.params || '{}'), limite_janela: p.window_limit, janela_horas: p.window_hours, timeout_segundos: p.timeout_s, max_tentativas: p.max_retries, custo_centavos: p.cost_cents, pago: !!p.paid, pago_autorizado_por: p.paid_authorized_by || null, orcamento_diario_centavos: p.daily_budget_cents, orcamento_mensal_centavos: p.monthly_budget_cents, suporta_callback: !!p.supports_callback, suporta_consulta: !!p.supports_polling, permitir_rede_local: !!p.allow_private_network, integracao_direta: p.mode === 'integrado' && INTEGRATED_KINDS.includes(p.kind), atualizado_em: iso(p.updated_at) });
+function listProviders() { return { status: 'ok', tipos: KINDS, integracao_direta_disponivel: INTEGRATED_KINDS, itens: db.get().prepare('SELECT * FROM photo_providers ORDER BY id').all().map(provOut) }; }
+function saveProvider(ctx, a = {}) {
+  const actor = I.actorOf(ctx);
+  const id = str(a.id, 'id', { max: 40 }).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(id)) throw err(400, 'id_invalido', 'id: 2 a 40 caracteres (a-z, 0-9, -)');
+  const d = db.get();
+  return db.tx(() => {
+    const cur = provider(d, id);
+    const row = cur ? { ...cur } : { id, name: id, kind: 'mcp_externo', mode: 'externo', enabled: 0, endpoint: '', poll_endpoint: '', credential_env: '', webhook_secret_env: '', formats: '["image/png","image/jpeg","image/webp"]', width: 1536, height: 1024, params: '{}', window_limit: 0, window_hours: 6, timeout_s: 120, max_retries: 2, cost_cents: 0, paid: 0, paid_authorized_by: '', daily_budget_cents: 0, monthly_budget_cents: 0, supports_callback: 0, supports_polling: 0, allow_private_network: 0 };
+    for (const [k, col] of Object.entries(PROV_FIELDS)) {
+      if (a[k] === undefined) continue;
+      let v = a[k];
+      if (['enabled', 'paid', 'supports_callback', 'supports_polling', 'allow_private_network'].includes(col)) v = v === true || v === 1 || v === '1' ? 1 : 0;
+      else if (['width', 'height', 'window_limit', 'window_hours', 'timeout_s', 'max_retries', 'cost_cents', 'daily_budget_cents', 'monthly_budget_cents'].includes(col)) { v = Number(v); if (!Number.isInteger(v) || v < 0 || v > 1e9) throw err(400, 'valor_invalido', `${k} deve ser inteiro ≥ 0`); }
+      else if (col === 'params' || col === 'formats') { try { v = JSON.stringify(typeof v === 'string' ? JSON.parse(v) : v); } catch { throw err(400, 'json_invalido', `${k} deve ser JSON`); } }
+      else v = String(v).trim().slice(0, col.includes('endpoint') ? 500 : 120);
+      row[col] = v;
+    }
+    if (!KINDS.includes(row.kind)) throw err(400, 'tipo_invalido', `tipo: ${KINDS.join(', ')}`);
+    if (!['externo', 'integrado'].includes(row.mode)) throw err(400, 'modo_invalido', 'modo: externo ou integrado');
+    if (row.mode === 'integrado' && !INTEGRATED_KINDS.includes(row.kind)) throw err(400, 'sem_integracao_direta', `Integração direta disponível só para: ${INTEGRATED_KINDS.join(', ')}. Para ${row.kind}, use o modo externo (o agente gera e entrega pelo MCP) ou um serviço compatível com http_generico.`);
+    for (const col of ['credential_env', 'webhook_secret_env']) if (row[col] && !/^[A-Z][A-Z0-9_]{1,63}$/.test(row[col])) throw err(400, 'variavel_invalida', `${col}: nome de variável de ambiente (A-Z, 0-9, _). O valor da credencial nunca é gravado no banco.`);
+    for (const col of ['endpoint', 'poll_endpoint']) {
+      if (!row[col]) continue;
+      let u; try { u = new URL(row[col].replace('{id}', 'x')); } catch { throw err(400, 'endpoint_invalido', `${col} inválido`); }
+      if (u.username || u.password) throw err(400, 'endpoint_invalido', 'Credenciais na URL não são aceitas (use credencial_env)');
+      if (u.protocol !== 'https:' && !(row.allow_private_network && u.protocol === 'http:')) throw err(400, 'endpoint_nao_https', `${col} precisa ser https (http só com permitir_rede_local, para geradores locais)`);
+    }
+    if (row.mode === 'integrado' && row.enabled && !row.endpoint) throw err(400, 'endpoint_obrigatorio', 'Modo integrado ativo exige endpoint');
+    if (a.autorizar_pago === true) row.paid_authorized_by = `${actor} em ${new Date(now()).toISOString()}`;
+    if (a.autorizar_pago === false || !row.paid) row.paid_authorized_by = row.paid ? '' : '';
+    const cols = Object.keys(row).filter((k) => !['created_at', 'updated_at'].includes(k));
+    if (cur) d.prepare(`UPDATE photo_providers SET ${cols.filter((k) => k !== 'id').map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...cols.filter((k) => k !== 'id').map((k) => row[k]), sql(), id);
+    else d.prepare(`INSERT INTO photo_providers (${cols.join(', ')}, updated_at) VALUES (${cols.map(() => '?').join(', ')}, ?)`).run(...cols.map((k) => row[k]), sql());
+    audit(d, { event: cur ? 'fornecedor.alterado' : 'fornecedor.criado', detail: `${id} (${row.kind}/${row.mode}, ativo=${row.enabled}, pago=${row.paid}${row.paid_authorized_by ? ', pago autorizado' : ''})`, actor });
+    return { status: 'ok', fornecedor: provOut(provider(d, id)) };
+  }, { immediate: true });
+}
+function getSettings() { return { status: 'ok', configuracao: cfg(), padroes: pcfg.DEFAULTS, limites_aceitos: pcfg.BOUNDS }; }
+function saveSettings(ctx, patch) {
+  const changed = pcfg.set(patch, I.actorOf(ctx));
+  db.tx(() => audit(db.get(), { event: 'configuracao.alterada', detail: JSON.stringify(changed).slice(0, 480), actor: I.actorOf(ctx) }));
+  return { status: 'ok', alteradas: changed, configuracao: cfg() };
+}
+/** Modo manual: o administrador anexa uma foto a uma receita (cria/usa um trabalho; a autorização "manual" não conta no limite de geração). */
+async function manualAttach(ctx, a = {}) {
+  const actor = I.actorOf(ctx);
+  const d = db.get();
+  const code = str(a.codigo_receita, 'codigo_receita', { max: 16 }).toUpperCase().replace(/^#/, '');
+  const prep = db.tx(() => {
+    const r = d.prepare('SELECT id, code, title, cover, status FROM recipes WHERE code = ?').get(code);
+    if (!r) throw err(404, 'receita_inexistente', 'Receita não encontrada');
+    if (r.cover) throw err(409, 'capa_existente', 'A receita já tem capa; capas existentes não são substituídas');
+    let job = d.prepare("SELECT * FROM photo_jobs WHERE recipe_id = ? AND state NOT IN ('completed', 'failed', 'skipped') LIMIT 1").get(r.id);
+    if (job && I.ACTIVE.includes(job.state) && !['generated'].includes(job.state)) throw err(409, 'trabalho_ativo', `A receita tem um trabalho ativo (${job.state}); aguarde ou cancele no painel`);
+    if (!job) {
+      const id = newId('pj');
+      d.prepare("INSERT INTO photo_jobs (id, recipe_id, recipe_code, recipe_title, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)").run(id, r.id, r.code, r.title, sql(), sql());
+      job = getJob(d, id);
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const aid = newId('pa');
+    move(d, job, 'reserved', { actor, detail: 'modo manual (administrador)', set: { reservation_token_hash: sha(token), reserved_until: sql(cfg().autorizacao_minutos * 60e3), content_hash: I.contentHash(r.id), next_attempt_id: aid, provider_id: 'manual', worker_id: actor } });
+    d.prepare("INSERT INTO photo_generation_attempts (id, job_id, recipe_code, auth_token_hash, authorized_at, state, origin, publish_key, provider_id, updated_at) VALUES (?, ?, ?, ?, ?, 'authorized', 'manual', ?, 'manual', ?)").run(aid, job.id, r.code, sha(token), sql(), `pub_${aid}`, sql());
+    move(d, job, 'generation_authorized', { actor, attempt: aid, detail: 'foto anexada pelo administrador (não é geração; não conta no limite)' });
+    return { job: getJob(d, job.id), token, aid };
+  }, { immediate: true });
+  return deliver(ctx, { ...a, trabalho_id: prep.job.id, tentativa_id: prep.aid, credencial: prep.token, idempotency_key: a.idempotency_key || `manual-${prep.aid}` });
+}
+
+/** receber_imagem_universal com vínculo opcional a um trabalho (persistir primeiro; vincular sem consumir autorização). */
+async function receiveAndLink(ctx, a = {}) {
+  const r = await require('./imgxfer').receive(ctx, a);
+  if (!a.trabalho_id) return r;
+  if (ctx?.user?.role !== 'admin') throw err(403, 'somente_admin', 'Vincular a um trabalho fotográfico exige administrador');
+  const d = db.get();
+  const { job, at } = locate(d, a);
+  const linked = await attachFile(ctx, { arquivo_id: r.arquivo_id, cliente: a.cliente }, { job, at, actor: I.actorOf(ctx) });
+  return { ...r, vinculado: { trabalho_id: job.id, tentativa_id: at.id, estado: universalState(d, getJob(d, job.id)), sha256: linked.sha256 }, proximo_passo: 'registrar_avaliacao_imagem com arquivo_sha256 = sha256' };
+}
+function operations({ limite = 50 } = {}) {
+  return db.get().prepare('SELECT o.id, o.kind, o.job_id, o.attempt_id, o.provider_id, o.state, o.runs, o.polls, o.next_run_at, o.lease_until, o.error_code, o.error_message, o.created_at, o.finished_at, j.recipe_code, j.recipe_title FROM photo_operations o LEFT JOIN photo_jobs j ON j.id = o.job_id ORDER BY o.created_at DESC LIMIT ?').all(Math.min(500, Math.max(1, limite)));
+}
+
+function startup() {
+  try {
+    const r = reconcile(null);
+    if (r.operacoes_lease_vencido || r.reservas_expiradas) console.log(`📸 Motor fotográfico: ${r.operacoes_lease_vencido} operação(ões) retomada(s), ${r.reservas_expiradas} reserva(s) tratada(s).`);
+  } catch (e) { console.error('[fotos v2] reconciliação ao iniciar:', e.message); }
+  if (process.env.PHOTO_WORKER !== 'off') start();
+  return worker;
+}
+
+module.exports = {
+  VERSION, STATES, capabilities, nextTask, authorize: authorizeOrThrow, deliver, reviewImage, requestPublish, consult, listPending, reconcile, diagnose,
+  listProviders, saveProvider, getSettings, saveSettings, manualAttach, attachFile, locate, universalState, buildPrompt, receiveAndLink, operations,
+  start, stop, tick, drain, kick, startup, worker, _test, setOp, getOp, INTEGRATED_KINDS, KINDS,
+};

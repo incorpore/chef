@@ -56,7 +56,7 @@ test.before(async () => {
   await ana.req('POST', '/api/v1/auth/login', { body: { email: 'ana@exemplo.com', password: PASS } });
   await other.req('POST', '/api/v1/auth/login', { body: { email: 'beto@exemplo.com', password: PASS } });
 });
-test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('menu: visitante vê "Entrar"; logado vê o menu da conta (perfil, painel, sair) e não vê "Entrar"', async () => {
   for (const url of ['/', '/receitas', '/sobre']) {

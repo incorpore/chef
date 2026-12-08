@@ -110,7 +110,7 @@ test.before(async () => {
   await author.req('POST', '/api/v1/auth/login', { email: 'aut@exemplo.com', password: PASS });
   await admin.req('PUT', '/api/v1/settings', { siteUrl: 'https://receitas.exemplo.com.br' });
 });
-test.after(() => { server.close(); gServer.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.close(); gServer.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 test('sem chave: painel mostra a configuração guiada e a API responde com mensagem clara', async () => {
   const st = await admin.req('GET', '/api/v1/gsc/status');

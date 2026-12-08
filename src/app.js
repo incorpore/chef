@@ -81,10 +81,11 @@ function createApp() {
   app.use('/api/v1/import/json', express.json({ limit: '20mb' }));
   app.use('/mcp', express.json({ limit: '30mb' })); // fotos/vídeos em base64 pelo MCP (até 20 MB)
   // Imagens em Base64 (até 20 MB → ~27 MB de JSON): recebimento universal e conclusão fotográfica
-  app.use(['/api/v1/imagens/receber', '/api/v1/imagens/testar', '/api/v1/producao-fotos/concluir', '/api/v1/producao-fotos/entregar', '/api/v1/producao-fotos/arquivo', '/api/v1/producao-fotos/anexar'], express.json({ limit: '30mb' }));
-  // Webhook de fornecedor: corpo cru preservado para conferir a assinatura HMAC
-  app.use('/api/v1/producao-fotos/webhook', express.json({ limit: '30mb', verify: (req, res, buf) => { req.rawBody = Buffer.from(buf); } }));
-  app.use(express.json({ limit: '1mb' }));
+  app.use(['/api/v1/imagens/receber', '/api/v1/imagens/testar', '/api/v1/producao-fotos/concluir', '/api/v1/producao-fotos/v2/entregar', '/api/v1/producao-fotos/v2/manual'], express.json({ limit: '30mb' }));
+  // Webhook de fornecedor: o corpo BRUTO é necessário para conferir a assinatura HMAC (não passa pelo JSON global)
+  const isWebhook = (req) => /^\/api\/v1\/producao-fotos\/fornecedores\/[^/]+\/webhook$/.test(req.path);
+  const json1mb = express.json({ limit: '1mb' });
+  app.use((req, res, next) => (isWebhook(req) ? next() : json1mb(req, res, next)));
   app.use(express.urlencoded({ extended: false, limit: '100kb', parameterLimit: 100 }));
   // MCP: clientes que não deixam configurar cabeçalho (ex.: conectores do claude.ai) usam /mcp/k/<chave>
   app.use((req, res, next) => {

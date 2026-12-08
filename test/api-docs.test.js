@@ -65,7 +65,7 @@ test.before(async () => {
   ids.ad = (await admin.req('post', '/api/v1/ads', { name: 'Topo', slot: 'header', html: '<b>x</b>' })).data.id;
   key = (await admin.req('post', '/api/v1/keys', { name: 'teste' })).data.key;
 });
-test.after(() => { server.close(); db.close(); try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* variante de cache gravada em segundo plano: sobra só o diretório temporário */ } });
+test.after(() => { server.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 /** Rotas registradas no Express → "get /recipes/{ref}" */
 function serverRoutes() {

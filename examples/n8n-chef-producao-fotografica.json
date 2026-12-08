@@ -1,0 +1,233 @@
+{
+  "name": "Chef — produção fotográfica universal (MCP)",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Início",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/mcp",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'obter_proxima_tarefa_fotografica', arguments: { idempotency_key: 'n8n-tarefa-' + $execution.id, fornecedor: 'mcp-externo' } } }) }}",
+        "options": {}
+      },
+      "name": "Obter tarefa",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/mcp",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'autorizar_geracao_fotografica', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, credencial: $('Obter tarefa').item.json.result.structuredContent.credencial, idempotency_key: 'n8n-auth-' + $execution.id } } }) }}",
+        "options": {}
+      },
+      "name": "Autorizar geração",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        640,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "notesInFlow": true
+      },
+      "name": "Gerar imagem (seu gerador)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        860,
+        300
+      ],
+      "notes": "Substitua por um nó do seu gerador usando {{ $('Obter tarefa').item.json.result.structuredContent.prompt_geracao }}. Ele deve devolver url_imagem (https) e, se houver avaliador de visão, a avaliação."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/mcp",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'entregar_fotografia', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id, tentativa_id: $('Obter tarefa').item.json.result.structuredContent.tentativa_id, credencial: $('Obter tarefa').item.json.result.structuredContent.credencial, fonte: { tipo: 'url', url: $json.url_imagem }, avaliacao: $json.avaliacao, idempotency_key: 'n8n-entrega-' + $execution.id, cliente: { cliente: 'n8n' } } } }) }}",
+        "options": {}
+      },
+      "name": "Entregar fotografia",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1080,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "seconds"
+      },
+      "name": "Aguardar worker",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CHEF_URL }}/mcp",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CHEF_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'consultar_trabalho_fotografico', arguments: { trabalho_id: $('Obter tarefa').item.json.result.structuredContent.trabalho_id } } }) }}",
+        "options": {}
+      },
+      "name": "Consultar trabalho",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Início": {
+      "main": [
+        [
+          {
+            "node": "Obter tarefa",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Obter tarefa": {
+      "main": [
+        [
+          {
+            "node": "Autorizar geração",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Autorizar geração": {
+      "main": [
+        [
+          {
+            "node": "Gerar imagem (seu gerador)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gerar imagem (seu gerador)": {
+      "main": [
+        [
+          {
+            "node": "Entregar fotografia",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Entregar fotografia": {
+      "main": [
+        [
+          {
+            "node": "Aguardar worker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aguardar worker": {
+      "main": [
+        [
+          {
+            "node": "Consultar trabalho",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {},
+  "meta": {
+    "descricao": "tarefa → autorização → gerar (seu nó) → entregar_fotografia → consultar. Sem avaliação, a imagem fica aguardando avaliador (registrar_avaliacao_imagem). Variáveis: CHEF_URL e CHEF_KEY (chave de administrador)."
+  }
+}
