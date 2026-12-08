@@ -81,6 +81,7 @@ test.before(async () => {
   await new Promise((r) => fake.once('listening', r));
   F = `http://127.0.0.1:${fake.address().port}`;
   db.open(path.join(tmp, 'chef-test.db'));
+  require('../src/photoconfig').set({ concorrencia: 1 }); // modo de uma execução por vez (configurável)
   prod._test.now = () => Date.now() + offset;
   server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));

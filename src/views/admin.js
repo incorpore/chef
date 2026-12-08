@@ -840,7 +840,24 @@ function photoProdPage({ user }) {
     <section class="panel"><h2>Tentativas</h2><table class="table table-admin pp-table"><thead><tr><th>Prévia</th><th>Receita</th><th>Resultado</th><th>Nota</th><th>Quando</th></tr></thead><tbody data-pp-attempts></tbody></table></section>
     <section class="panel"><h2>Fila</h2><form class="admin-filter" data-pp-filter><select name="estado"><option value="">Todos os estados</option>${['pending', 'retry_wait', 'generation_authorized', 'generating', 'generated', 'approved', 'uploading', 'completed', 'manual_review', 'blocked', 'failed', 'skipped'].map((s) => `<option>${s}</option>`).join('')}</select></form>
       <table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Tentativas</th><th>Atualizado</th><th></th></tr></thead><tbody data-pp-jobs></tbody></table></section>
-    <section class="panel"><h2>Erros e alertas recentes</h2><ul class="pp-errors" data-pp-errors></ul></section>` });
+    <section class="panel"><h2>Erros e alertas recentes</h2><ul class="pp-errors" data-pp-errors></ul></section>
+    <h2 id="motor">Produção Fotográfica — motor universal</h2>
+    <section class="panel"><p>Qualquer agente com MCP produz fotos: <code>obter_proxima_tarefa_fotografica</code> (reserva, não consome limite) → <code>autorizar_geracao_fotografica</code> (conta no limite) → gera <b>uma</b> imagem → <code>entregar_fotografia</code>. Depois da entrega, o <b>worker do servidor</b> aplica a marca-d'água, converte e publica, mesmo que o agente desconecte. Sem avaliação registrada nada é publicado (o servidor não inventa avaliação). Detalhes em <code>docs/PRODUCAO-FOTOGRAFICA.md</code>.</p>
+      <div class="stats" data-pe-stats></div><p data-pe-worker></p><p><button class="btn btn-ghost btn-sm" data-pe-reconcile>Reconciliar agora</button></p></section>
+    <section class="panel"><h2>Trabalhos ativos e pendentes</h2><table class="table table-admin pp-table"><thead><tr><th>Receita</th><th>Estado</th><th>Arquivo / avaliação</th><th>Operação</th><th>Próxima ação</th></tr></thead><tbody data-pe-pending></tbody></table></section>
+    <section class="panel"><h2>Operações do worker</h2><table class="table table-admin pp-table"><thead><tr><th>Operação</th><th>Receita</th><th>Estado</th><th>Execuções</th><th>Erro</th><th>Criada</th></tr></thead><tbody data-pe-ops></tbody></table></section>
+    <section class="panel"><h2>Anexar foto manualmente</h2><p class="hint">A foto passa pelas mesmas validações (formato, 3:2, repetição, avaliação mínima 95) e não conta como geração. Capas existentes nunca são substituídas.</p>
+      <form class="pe-form" data-pe-manual>
+        <label class="field"><span>Código da receita</span><input name="codigo_receita" required maxlength="16" placeholder="KYM9J5"></label>
+        <label class="field"><span>Foto (JPEG, PNG ou WebP, horizontal 3:2)</span><input name="foto" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+        <fieldset class="pe-notas"><legend>Avaliação</legend>${[['fidelidade', 30], ['realismo', 25], ['texturas', 15], ['aparencia_apetitosa', 10], ['iluminacao', 10], ['composicao', 5], ['ausencia_artefatos', 5]].map(([k, m]) => `<label class="field"><span>${k.replace('_', ' ')} (0–${m})</span><input name="n_${k}" type="number" min="0" max="${m}" required></label>`).join('')}
+          <label class="pe-check"><input name="fidelidade_confirmada" type="checkbox"> <span>A foto mostra exatamente o prato da receita</span></label>
+          <label class="field"><span>Justificativa</span><input name="justificativa" required minlength="20" maxlength="1000"></label></fieldset>
+        <div><button class="btn btn-primary">Anexar e publicar</button></div></form></section>
+    <section class="panel"><h2>Fornecedores</h2><table class="table table-admin pp-table"><thead><tr><th>Fornecedor</th><th>Tipo / modo</th><th>Situação</th><th>Limites</th><th>Credencial</th></tr></thead><tbody data-pe-providers></tbody></table>
+      <details><summary>Cadastrar ou alterar fornecedor (JSON)</summary><p class="hint">Credenciais: informe só o NOME da variável de ambiente (<code>credencial_env</code>); o valor nunca vai para o banco. Fornecedor pago exige <code>"autorizar_pago": true</code>. Integração direta: <code>http_generico</code>; os demais entram como agentes MCP (modo externo).</p>
+        <form data-pe-provider><textarea name="json" rows="8" class="mono">{"id": "meu-gerador", "nome": "Meu gerador", "tipo": "http_generico", "modo": "integrado", "ativo": false, "endpoint": "https://", "credencial_env": "MEU_GERADOR_TOKEN", "suporta_consulta": false, "limite_janela": 0}</textarea><div><button class="btn">Salvar fornecedor</button></div></form></details></section>
+    <section class="panel"><h2>Limites e prazos</h2><form class="pe-form" data-pe-settings></form></section>` });
 }
 
 function linksPage({ user }) {

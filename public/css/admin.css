@@ -564,3 +564,12 @@ span.stock-chip.off { cursor: default; opacity: .7; }
 .pp-table img { width: 96px; height: 64px; object-fit: cover; border-radius: 8px; display: block; }
 .pp-errors { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; overflow-wrap: anywhere; }
 @media (max-width: 700px) { .pp-table tr { display: block; } .pp-table td { display: block; } .pp-table td:first-child { grid-row: auto; } }
+/* Produção fotográfica — motor universal */
+.pe-form { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); align-items: end; }
+.pe-form > div, .pe-form .pe-notas { grid-column: 1 / -1; }
+.pe-notas { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); border: 1px solid var(--line, #ddd); border-radius: 10px; padding: 12px; }
+[data-pe-provider] textarea { width: 100%; font-family: ui-monospace, monospace; font-size: 13px; }
+.pe-form .field, .pe-notas .field { min-width: 0; }
+.pe-form .field input, .pe-notas .field input { width: 100%; min-width: 0; box-sizing: border-box; }
+.pe-check { display: flex; gap: 8px; align-items: center; grid-column: 1 / -1; min-width: 0; }
+.pe-check span { overflow-wrap: anywhere; }

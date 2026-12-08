@@ -61,6 +61,7 @@ router.use((req, res, next) => {
 
 // Corpo JSON precisa ser objeto ou lista
 router.use((req, res, next) => {
+  if (/^\/producao-fotos\/fornecedores\/[^/]+\/webhook$/.test(req.path)) return next(); // corpo bruto (assinatura HMAC)
   if (['POST', 'PUT', 'PATCH'].includes(req.method) && req.is('application/json') && (req.body === null || typeof req.body !== 'object')) return res.status(400).json({ error: 'JSON inválido' });
   next();
 });
@@ -554,7 +555,7 @@ router.get('/producao-fotos/diagnostico', auth.requireAdmin, async (req, res) =>
 // ---------------- Imagens: recebimento universal (qualquer cliente; não publica nada) ----------------
 const imgx = () => require('../imgxfer');
 router.get('/imagens/capacidades', (req, res) => res.json(imgx().capabilities(baseUrl(req))));
-router.post('/imagens/receber', auth.requireUser, wrap(async (req, res) => res.json(await imgx().receive(pctx(req), req.body || {}))));
+router.post('/imagens/receber', auth.requireUser, wrap(async (req, res) => res.json(await require('../photoengine').receiveAndLink(pctx(req), req.body || {}))));
 router.post('/imagens/testar', auth.requireUser, wrap(async (req, res) => res.json(await imgx().testReceive(pctx(req), req.body || {}))));
 router.get('/imagens/diagnostico', auth.requireUser, (req, res) => res.json(imgx().diagnose(pctx(req))));
 router.post('/imagens/transferencias', auth.requireUser, (req, res) => res.status(201).json(imgx().start(pctx(req), req.body || {}, { baseUrl: baseUrl(req) })));
@@ -565,6 +566,27 @@ router.delete('/imagens/transferencias/:id', auth.requireUser, (req, res) => res
 // Upload HTTP complementar: corpo cru + assinatura curta de uso único criada pela sessão autenticada (iniciar_transferencia_imagem)
 router.put('/imagens/transferencias/:id/conteudo', rateLimit('img-put', 30, 60e3), (req, res, next) => { imgx().checkUpload(req.params.id, String(req.query.assinatura || ''), Number(req.get('content-length') || 0)); next(); }, express.raw({ type: () => true, limit: '26mb' }), (req, res) => res.json(imgx().putContent(req.params.id, String(req.query.assinatura || ''), req.body)));
 
+// Universal Image Production Engine 2.0 (ver docs/PRODUCAO-FOTOGRAFICA.md)
+const eng = () => require('../photoengine');
+router.get('/producao-fotos/v2/capacidades', auth.requireAdmin, (req, res) => res.json(eng().capabilities(baseUrl(req))));
+router.post('/producao-fotos/v2/tarefa', auth.requireAdmin, (req, res) => res.json(eng().nextTask(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/autorizar', auth.requireAdmin, (req, res) => res.json(eng().authorize(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/entregar', auth.requireAdmin, wrap(async (req, res) => res.json(await eng().deliver(pctx(req), req.body || {}))));
+router.post('/producao-fotos/v2/avaliacao', auth.requireAdmin, (req, res) => res.json(eng().reviewImage(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/publicar', auth.requireAdmin, (req, res) => res.status(202).json(eng().requestPublish(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/consulta', auth.requireAdmin, (req, res) => res.json(eng().consult(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/pendentes', auth.requireAdmin, (req, res) => res.json(eng().listPending(pctx(req), req.body || {})));
+router.post('/producao-fotos/v2/reconciliar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.reconciliar'); res.json(eng().reconcile(pctx(req))); });
+router.get('/producao-fotos/v2/diagnostico', auth.requireAdmin, wrap(async (req, res) => res.json(await eng().diagnose(pctx(req)))));
+router.post('/producao-fotos/v2/gerar', auth.requireAdmin, (req, res) => res.status(202).json(require('../photoproviders').startIntegrated(pctx(req), req.body || {})));
+router.get('/producao-fotos/v2/operacoes', auth.requireAdmin, (req, res) => res.json({ items: eng().operations({ limite: Number(req.query.limite) || 50 }) }));
+router.get('/producao-fotos/v2/fornecedores', auth.requireAdmin, (req, res) => res.json(eng().listProviders()));
+router.post('/producao-fotos/v2/fornecedores', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.fornecedor', String(req.body?.id || '').slice(0, 40)); res.json(eng().saveProvider(pctx(req), req.body || {})); });
+router.get('/producao-fotos/v2/configuracao', auth.requireAdmin, (req, res) => res.json(eng().getSettings()));
+router.put('/producao-fotos/v2/configuracao', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.configuracao'); res.json(eng().saveSettings(pctx(req), req.body || {})); });
+router.post('/producao-fotos/v2/manual', auth.requireAdmin, wrap(async (req, res) => { auth.audit(req, 'fotos.manual', String(req.body?.codigo_receita || '').slice(0, 16)); res.json(await eng().manualAttach(pctx(req), req.body || {})); }));
+// Webhook do fornecedor: sem sessão; autenticado por HMAC + carimbo de tempo + proteção contra repetição
+router.post('/producao-fotos/fornecedores/:id/webhook', rateLimit('photo-webhook', 120, 60e3), express.raw({ type: () => true, limit: '30mb' }), wrap(async (req, res) => res.json(await require('../photoproviders').webhook(req.params.id, Buffer.isBuffer(req.body) ? req.body : Buffer.from(''), { timestamp: req.get('x-chef-timestamp'), signature: req.get('x-chef-assinatura') }))));
 router.post('/producao-fotos/recuperar', auth.requireAdmin, (req, res) => res.json({ status: 'ok', ...photo().recover({ actor: req.user.email }) }));
 router.post('/producao-fotos/pausar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.pausar', String(req.body?.motivo || '').slice(0, 200)); res.json(photo().setPaused(pctx(req), true, req.body?.motivo)); });
 router.post('/producao-fotos/retomar', auth.requireAdmin, (req, res) => { auth.audit(req, 'fotos.retomar'); res.json(photo().setPaused(pctx(req), false)); });

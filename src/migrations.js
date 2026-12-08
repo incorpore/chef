@@ -249,14 +249,134 @@ CREATE INDEX IF NOT EXISTS idx_image_transfer_events ON image_transfer_events(ev
       d.exec('DROP TABLE IF EXISTS image_transfer_chunks; DROP TABLE IF EXISTS image_transfers; DROP TABLE IF EXISTS image_files; DROP TABLE IF EXISTS image_transfer_events;');
     },
   },
+  {
+    id: '2026_12_photo_engine_v2',
+    description: 'Universal Image Production Engine 2.0: operações do worker (fila persistente com lease), fornecedores, configuração de limites, avaliação vinculada ao hash',
+    up(d) {
+      d.exec(`
+CREATE TABLE IF NOT EXISTS photo_operations (
+  id TEXT PRIMARY KEY,                        -- op_…
+  kind TEXT NOT NULL,                         -- publicar · gerar
+  job_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL DEFAULT '',
+  provider_id TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'queued',       -- queued · running · retry_wait · waiting_provider · done · failed · cancelled
+  idempotency_key TEXT NOT NULL,
+  lease_owner TEXT NOT NULL DEFAULT '',
+  lease_until TEXT,
+  heartbeat_at TEXT,
+  runs INTEGER NOT NULL DEFAULT 0,
+  max_runs INTEGER NOT NULL DEFAULT 6,
+  polls INTEGER NOT NULL DEFAULT 0,
+  next_run_at TEXT NOT NULL DEFAULT (datetime('now')),
+  external_id TEXT NOT NULL DEFAULT '',       -- id do trabalho no fornecedor (modo integrado)
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL DEFAULT '',
+  requested_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_photo_operations_idem ON photo_operations(kind, idempotency_key);
+-- Uma única operação viva de cada tipo por tentativa (nunca duas publicações em paralelo)
+CREATE UNIQUE INDEX IF NOT EXISTS ux_photo_operations_live ON photo_operations(kind, attempt_id) WHERE state IN ('queued', 'running', 'retry_wait', 'waiting_provider') AND attempt_id != '';
+CREATE INDEX IF NOT EXISTS idx_photo_operations_run ON photo_operations(state, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_photo_operations_job ON photo_operations(job_id);
+CREATE TABLE IF NOT EXISTS photo_providers (
+  id TEXT PRIMARY KEY,                        -- slug
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,                         -- mcp_externo · http_generico · openai · google · comfyui · local · personalizado
+  mode TEXT NOT NULL DEFAULT 'externo',       -- externo (agente gera e entrega pelo MCP) · integrado (o Chef chama o fornecedor)
+  enabled INTEGER NOT NULL DEFAULT 0,
+  endpoint TEXT NOT NULL DEFAULT '',
+  poll_endpoint TEXT NOT NULL DEFAULT '',
+  credential_env TEXT NOT NULL DEFAULT '',    -- NOME da variável de ambiente com a credencial (o valor nunca vai para o banco)
+  webhook_secret_env TEXT NOT NULL DEFAULT '',
+  formats TEXT NOT NULL DEFAULT '["image/png","image/jpeg","image/webp"]',
+  width INTEGER NOT NULL DEFAULT 1536,
+  height INTEGER NOT NULL DEFAULT 1024,
+  params TEXT NOT NULL DEFAULT '{}',
+  window_limit INTEGER NOT NULL DEFAULT 0,    -- 0 = só o limite global
+  window_hours INTEGER NOT NULL DEFAULT 6,
+  timeout_s INTEGER NOT NULL DEFAULT 120,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  cost_cents INTEGER NOT NULL DEFAULT 0,      -- custo estimado por geração
+  paid INTEGER NOT NULL DEFAULT 0,
+  paid_authorized_by TEXT NOT NULL DEFAULT '',
+  daily_budget_cents INTEGER NOT NULL DEFAULT 0,
+  monthly_budget_cents INTEGER NOT NULL DEFAULT 0,
+  supports_callback INTEGER NOT NULL DEFAULT 0,
+  supports_polling INTEGER NOT NULL DEFAULT 0,
+  allow_private_network INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+INSERT OR IGNORE INTO photo_providers (id, name, kind, mode, enabled) VALUES ('mcp-externo', 'Agente MCP externo (qualquer cliente)', 'mcp_externo', 'externo', 1);
+INSERT OR IGNORE INTO photo_providers (id, name, kind, mode, enabled) VALUES ('chatgpt', 'ChatGPT (gerador nativo, arquivo openai/fileParams)', 'mcp_externo', 'externo', 1);
+CREATE TABLE IF NOT EXISTS photo_engine_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS photo_worker_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  worker_id TEXT NOT NULL DEFAULT '',
+  started_at TEXT,
+  heartbeat_at TEXT,
+  last_op TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  processed INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO photo_worker_state (id) VALUES (1);
+`);
+      const add = (table, col, def) => { if (!d.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); };
+      add('photo_generation_attempts', 'provider_id', "TEXT NOT NULL DEFAULT ''");
+      add('photo_generation_attempts', 'cost_cents', 'INTEGER NOT NULL DEFAULT 0');
+      add('photo_quality_reviews', 'file_sha256', "TEXT NOT NULL DEFAULT ''");
+      add('photo_quality_reviews', 'reviewer_kind', "TEXT NOT NULL DEFAULT 'agente'");
+      add('photo_jobs', 'next_attempt_id', "TEXT NOT NULL DEFAULT ''");
+      add('photo_jobs', 'provider_id', "TEXT NOT NULL DEFAULT ''");
+      // Avaliações antigas: vincula ao hash do arquivo da própria tentativa (quando conhecido)
+      d.exec("UPDATE photo_quality_reviews SET file_sha256 = COALESCE((SELECT a.file_sha256 FROM photo_generation_attempts a WHERE a.id = photo_quality_reviews.attempt_id), '') WHERE file_sha256 = ''");
+      d.exec("UPDATE photo_generation_attempts SET provider_id = 'chatgpt' WHERE provider_id = '' AND origin != 'legado'");
+      // Pendências migradas SEM autorização artificial: só registra o estado real de cada uma na auditoria
+      for (const j of d.prepare("SELECT j.id, j.recipe_code, j.state, (SELECT a.state FROM photo_generation_attempts a WHERE a.job_id = j.id ORDER BY a.authorized_at DESC, a.rowid DESC LIMIT 1) at_state, (SELECT a.file_sha256 FROM photo_generation_attempts a WHERE a.job_id = j.id ORDER BY a.authorized_at DESC, a.rowid DESC LIMIT 1) sha FROM photo_jobs j WHERE j.state NOT IN ('completed', 'failed', 'skipped')").all()) {
+        const semArquivo = !j.sha;
+        const detail = `estado real na migração: trabalho ${j.state}, tentativa ${j.at_state || 'nenhuma'}, ${semArquivo ? 'nenhum arquivo confirmado no servidor (não pode ser publicada sem reenvio; não bloqueia o catálogo)' : 'arquivo confirmado no servidor'}`;
+        d.prepare("INSERT INTO photo_audit_logs (job_id, event, from_state, to_state, detail, actor) VALUES (?, 'migracao.engine_v2', ?, ?, ?, 'migração')").run(j.id, j.state, j.state, detail);
+      }
+    },
+    down(d) {
+      // Só o que esta migração criou; colunas novas ficam (vazias, inofensivas). Receitas, fotos e histórico não são tocados.
+      d.exec('DROP TABLE IF EXISTS photo_operations; DROP TABLE IF EXISTS photo_providers; DROP TABLE IF EXISTS photo_engine_settings; DROP TABLE IF EXISTS photo_worker_state;');
+    },
+  },
 ];
 
 function ensure(d) {
   d.exec("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL DEFAULT (datetime('now')))");
 }
+/** Cópia consistente do banco antes de aplicar migrações num banco que já tem dados (VACUUM INTO). */
+function backup(d, pendingIds) {
+  if (process.env.MIGRATION_BACKUP === 'off') return null;
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const dir = path.join(require('./config').dataDir, 'backups');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `antes-${pendingIds[0]}-${new Date().toISOString().replace(/[:.]/g, '-')}.db`);
+  d.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+  console.log(`💾 Backup do banco antes das migrações (${pendingIds.join(', ')}): ${file}`);
+  return file;
+}
 function up(d) {
   ensure(d);
   const done = new Set(d.prepare('SELECT id FROM schema_migrations').all().map((r) => r.id));
+  const pending = MIGRATIONS.filter((m) => !done.has(m.id)).map((m) => m.id);
+  if (pending.length && done.size) {
+    try { backup(d, pending); } catch (e) { console.error(`[migração] backup falhou (${e.message}); migração cancelada para não arriscar os dados`); throw e; }
+  }
   for (const m of MIGRATIONS) {
     if (done.has(m.id)) continue;
     d.exec('BEGIN IMMEDIATE');

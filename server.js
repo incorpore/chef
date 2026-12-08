@@ -18,6 +18,8 @@ if (config.isProd && !config.baseUrl) console.log('ℹ️  BASE_URL não definid
 const app = createApp();
 // Produção de fotos: reconcilia trabalhos que ficaram pela metade (reservas vencidas, publicação interrompida)
 require('./src/photoprod').startup();
+// Motor universal: reconcilia operações e inicia o worker persistente (publica mesmo com o cliente MCP desconectado)
+require('./src/photoengine').startup();
 // Imagens recebidas: limpa temporários vencidos e mantém transferências abertas retomáveis após reinício
 require('./src/imgxfer').startup();
 // Retoma envios da newsletter que estavam em andamento quando o servidor parou

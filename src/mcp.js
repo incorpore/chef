@@ -127,6 +127,7 @@ TOOLS.push(...require('./mcp-dedupe').TOOLS); // receitas duplicadas: auditoria,
 TOOLS.push(...require('./mcp-links').TOOLS); // links quebrados e redirecionamentos 301
 TOOLS.push(...require('./mcp-photoprod').TOOLS); // controlador de produção fotográfica (fila, limite, avaliação, publicação)
 TOOLS.push(...require('./mcp-transfer').TOOLS); // recebimento universal de imagens (url, base64, fragmentos, upload HTTP)
+TOOLS.push(...require('./mcp-photoengine').TOOLS); // Universal Image Production Engine 2.0 (reserva, autorização, entrega, worker)
 
 /** Resumo de receita (economiza contexto do modelo nas listas). */
 function brief(r, withAll = false) {

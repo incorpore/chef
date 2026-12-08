@@ -655,4 +655,5 @@ function diagnose(ctx) {
 module.exports = {
   PROTOCOL, MIMES, CHUNK_MAX, validateImage, decodeBase64, bytesFrom, receive, testReceive, start, putChunk, checkUpload, putContent, finish, cancel, status,
   resolveForPhoto, markUsed, sweep, startup, capabilities, diagnose, getOwned, maxBytes,
+  store, inboxPath, originOf, fetchUrl, // motor universal (modo integrado: imagem vinda do fornecedor)
 };

@@ -1,5 +1,7 @@
 # Envio de imagens ao Chef por qualquer cliente MCP
 
+> **Produção fotográfica 2.0:** para gerar e publicar capas com qualquer agente (reserva, autorização, entrega em uma chamada e worker no servidor), veja [PRODUCAO-FOTOGRAFICA.md](PRODUCAO-FOTOGRAFICA.md). `receber_imagem_universal` e `iniciar_transferencia_imagem` aceitam `trabalho_id`/`tentativa_id` para vincular o arquivo ao trabalho.
+
 Protocolo `chef-img/1`. Funciona com qualquer cliente que fale MCP (JSON-RPC 2.0 em `POST /mcp`) e consiga usar pelo menos uma modalidade abaixo. Não exige SDK de fornecedor nem API paga.
 
 - **Receber uma imagem nunca publica nada e nunca consome autorização de geração.**

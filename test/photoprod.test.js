@@ -85,6 +85,7 @@ test.before(async () => {
   await new Promise((r) => fake.once('listening', r));
   F = `http://127.0.0.1:${fake.address().port}`;
   db.open(DBFILE);
+  require('../src/photoconfig').set({ concorrencia: 1 }); // estes testes cobrem o modo de uma execução por vez (configurável)
   prod._test.now = () => Date.now() + offset;
   await startServer();
   const adminId = auth.createUser({ email: 'adm@exemplo.com', name: 'Adm', password: `Pw-${crypto.randomBytes(8).toString('hex')}`, role: 'admin' });
@@ -319,6 +320,7 @@ test('interrupção durante o upload + reinicialização do servidor: a publica�
   await new Promise((r) => server.close(r));
   db.close();
   db.open(DBFILE);
+  require('../src/photoconfig').set({ concorrencia: 1 }); // estes testes cobrem o modo de uma execução por vez (configurável)
   const rec = prod.startup();
   await startServer();
   assert.equal(rec.publicacoes_concluidas_do_arquivo_preparado, 1);

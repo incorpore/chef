@@ -44,7 +44,7 @@ const TOOLS = [
 
   ['receber_imagem_universal', 'user', 'Receber imagem (URL, Base64 ou arquivo)',
     'Recebe UMA imagem por URL https, Base64/Data URI, arquivo_id já recebido ou (no ChatGPT) pelo parâmetro nativo "arquivo". Valida de verdade (assinatura binária, decodificação, tamanho, pixels) e devolve arquivo_id, SHA-256, formato, dimensões, tamanho e prazo de retenção. NÃO publica nada e NÃO consome autorização de geração. Para arquivos grandes, use iniciar_transferencia_imagem (fragmentos).',
-    { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: { fonte: FONTE, arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Em outros clientes use "fonte".' }, nome_arquivo: str('Opcional'), ...KEY, ...CLIENTE }, required: ['idempotency_key'], additionalProperties: false },
+    { type: 'object', $defs: { OpenAIFile: OPENAI_FILE }, properties: { fonte: FONTE, arquivo: { $ref: '#/$defs/OpenAIFile', description: 'Só no ChatGPT (openai/fileParams). Em outros clientes use "fonte".' }, nome_arquivo: str('Opcional'), trabalho_id: str('Opcional (administrador): vincula o arquivo recebido ao trabalho fotográfico'), tentativa_id: str('Opcional, junto com trabalho_id'), credencial: str('Opcional, junto com trabalho_id: credencial do trabalho'), ...KEY, ...CLIENTE }, required: ['idempotency_key'], additionalProperties: false },
     { ...WRITE, openWorldHint: true }, safe(async (a, call) => call('POST', '/imagens/receber', a)), { meta: { 'openai/fileParams': ['arquivo'] }, structured: true }],
 
   ['iniciar_transferencia_imagem', 'user', 'Iniciar transferência de imagem',
