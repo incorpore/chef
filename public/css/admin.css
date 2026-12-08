@@ -251,7 +251,10 @@ td.row-actions { display: table-cell; white-space: nowrap; }
 td.row-actions > * + * { margin-left: 10px; }
 /* Celular: lista de receitas como cartões com a caixa de seleção no canto */
 @media (max-width: 700px) {
-  .table-recipes tr { position: relative; grid-template-columns: 64px 1fr; padding: 12px 12px 12px 48px; gap: 2px 0; }
+  .table-recipes tr { position: relative; grid-template-columns: 64px minmax(0, 1fr); padding: 12px 12px 12px 48px; gap: 2px 0; }
+  /* códigos são aleatórios (W/M são largos): a célula pode encolher e o código vira reticências em vez de vazar */
+  .table-recipes td { min-width: 0; max-width: 100%; }
+  .table-recipes td .code-copy { max-width: 100%; min-width: 0; }
   .table-recipes td.col-check { position: absolute; left: 6px; top: 12px; width: auto; padding: 4px; }
   .table-recipes td:nth-child(2) { grid-row: span 4; padding-left: 0; }
   .table-recipes td:nth-child(4), .table-recipes td:nth-child(5), .table-recipes td:nth-child(6) { display: inline-flex; align-items: center; }

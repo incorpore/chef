@@ -35,7 +35,7 @@ async function startServer() {
   const recipes = require('../src/recipes');
   const uid = auth.createUser({ email: 'ana@exemplo.com', password: PASS, name: 'Ana', role: 'admin' });
   db.get().prepare("INSERT INTO categories (name, slug, icon) VALUES ('Tortas e salgados de forno', 'tortas', '🥧')").run();
-  recipes.create({ title: 'Bolo de cenoura', ingredients: '3 cenouras\n3 ovos', steps: 'Bata.\nAsse por 40 minutos.', status: 'published' }, uid);
+  recipes.create({ title: 'Bolo de cenoura', code: 'WMWMWM', /* código largo fixo: antes era aleatório e a auditoria oscilava */ ingredients: '3 cenouras\n3 ovos', steps: 'Bata.\nAsse por 40 minutos.', status: 'published' }, uid);
   recipes.create({
     title: 'Torta salgada de frango com requeijão cremoso, milho verde, ervilha e azeitonas pretas fatiadas', code: 'LONGA1', category_id: 1,
     description: 'Receita de teste com textos muito longos para verificar a responsividade em telas pequenas.',
